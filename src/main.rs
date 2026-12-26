@@ -291,22 +291,20 @@ impl App {
     /// primary dock's status capsule is used.
     fn toggle_flyout_at(&mut self, kind: menubar::Extra, right_px: i32, anchor: Option<(i32, i32)>) {
         let anchor = anchor.or_else(|| self.dock.status_flyout_anchor(kind));
-        if kind == menubar::Extra::Tray && anchor.is_some() {
-            self.close_flyout();
-            if let Some((right, top)) = anchor {
-                if native_bar::toggle_tray_overflow(right, top, self.dock.dpi) {
-                    return;
+        // Capsule taskbar: system status items open native Windows panels only, never falling back to the
+        // look-alike self-drawn flyouts. Classic dock + top menu bar keeps its own anchored flyouts.
+        if self.dock.config().dock_style == "capsule" {
+            if let Some(target) = native_bar::native_target_for(kind) {
+                self.close_flyout();
+                crate::picker::hide();
+                crate::fan::hide();
+                if let Some((right, top)) = anchor {
+                    native_bar::request_panel(target, right, top, self.dock.dpi);
                 }
-            }
-        } else if kind == menubar::Extra::KeyboardLayout && anchor.is_some() {
-            self.close_flyout();
-            native_bar::hide_tray_overflow();
-            if native_bar::open_input_switch() {
                 return;
             }
-        } else {
-            native_bar::hide_tray_overflow();
         }
+        native_bar::hide_tray_overflow();
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
         self.close_flyout();
         if same {

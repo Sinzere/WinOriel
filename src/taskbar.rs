@@ -1,6 +1,8 @@
 //! Hides the Windows taskbar while the dock runs and puts it back exactly as it was (port of Taskbar.cs).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -18,9 +20,14 @@ thread_local! {
     static ORIGINAL: Cell<isize> = const { Cell::new(0) };
     /// the show-event hook on Explorer's process and that process id (Explorer restarts get a new one)
     static WATCH: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
-    /// set while the native-shell bridge temporarily shows the hidden taskbar off-screen for UIA
-    static TEMP_SHOW: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Shared across threads: the native-shell UIA worker shows the hidden taskbar off-screen from its own
+/// thread, while on_show and keep_hidden run on the UI thread. A thread-local flag there let the hook
+/// hide the taskbar in the middle of a UIA call.
+static TEMP_SHOW: AtomicBool = AtomicBool::new(false);
+/// One off-screen UIA session at a time; moving Shell_TrayWnd from two threads would race.
+static UIA_GUARD: Mutex<()> = Mutex::new(());
 
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
@@ -35,7 +42,7 @@ fn is_bar(h: HWND) -> bool {
 /// Explorer shows the taskbar again on its own (leaving a fullscreen app, minimizing one, display changes):
 /// hide it the moment that happens instead of waiting for the next refresh tick, so it never flashes.
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && !h.0.is_null() && HIDDEN.get() && !TEMP_SHOW.get() && is_bar(h) {
+    if obj == 0 && !h.0.is_null() && HIDDEN.get() && !TEMP_SHOW.load(Ordering::SeqCst) && is_bar(h) {
         let _ = ShowWindowAsync(h, SW_HIDE);
     }
 }
@@ -164,6 +171,7 @@ pub fn hide() {
 /// exposes the native tray overflow and input indicator only while the taskbar window is visible, so when
 /// WinOriel hides the taskbar we move it off-screen for the callback and restore it immediately after.
 pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
+    let _guard = UIA_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     struct Restore {
         bar: HWND,
         rect: windows::Win32::Foundation::RECT,
@@ -182,7 +190,7 @@ pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
-            TEMP_SHOW.set(false);
+            TEMP_SHOW.store(false, Ordering::SeqCst);
         }
     }
     let (bar, _) = explorer_taskbar()?;
@@ -194,7 +202,7 @@ pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
         if GetWindowRect(bar, &mut rect).is_err() {
             return None;
         }
-        TEMP_SHOW.set(true);
+        TEMP_SHOW.store(true, Ordering::SeqCst);
         let restore = Restore { bar, rect };
         let _ = SetWindowPos(
             bar,
@@ -214,7 +222,7 @@ pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
 
 /// Explorer re-shows the taskbar after restarts or display changes.
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
+    if HIDDEN.get() && !TEMP_SHOW.load(Ordering::SeqCst) && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
         hide();
     }
 }
