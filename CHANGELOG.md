@@ -6,6 +6,8 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-26
+
 ### Added
 - Settings → Dock → "Dock style" (`DockStyle` in config.json, `"capsule"` by default): switches between the new capsule
   taskbar (an app icon capsule plus a system status capsule) and the classic dock (`"classic"`). Applies without a restart.
