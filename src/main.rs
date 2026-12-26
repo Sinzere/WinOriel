@@ -35,6 +35,7 @@ mod genie_gpu;
 mod gfx;
 mod menu;
 mod menubar;
+mod native_bar;
 mod picker;
 mod power;
 mod shell;
@@ -289,6 +290,23 @@ impl App {
     /// `anchor` is `(right, top)` in screen px when the click came from a bottom capsule; without it the
     /// primary dock's status capsule is used.
     fn toggle_flyout_at(&mut self, kind: menubar::Extra, right_px: i32, anchor: Option<(i32, i32)>) {
+        let anchor = anchor.or_else(|| self.dock.status_flyout_anchor(kind));
+        if kind == menubar::Extra::Tray && anchor.is_some() {
+            self.close_flyout();
+            if let Some((right, top)) = anchor {
+                if native_bar::toggle_tray_overflow(right, top, self.dock.dpi) {
+                    return;
+                }
+            }
+        } else if kind == menubar::Extra::KeyboardLayout && anchor.is_some() {
+            self.close_flyout();
+            native_bar::hide_tray_overflow();
+            if native_bar::open_input_switch() {
+                return;
+            }
+        } else {
+            native_bar::hide_tray_overflow();
+        }
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
         self.close_flyout();
         if same {

@@ -7,8 +7,8 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, ShowWindowAsync, SW_HIDE,
-    SW_SHOW,
+    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
+    ShowWindow, ShowWindowAsync, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
 };
 
 const ABS_AUTOHIDE: isize = 1;
@@ -18,6 +18,8 @@ thread_local! {
     static ORIGINAL: Cell<isize> = const { Cell::new(0) };
     /// the show-event hook on Explorer's process and that process id (Explorer restarts get a new one)
     static WATCH: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
+    /// set while the native-shell bridge temporarily shows the hidden taskbar off-screen for UIA
+    static TEMP_SHOW: Cell<bool> = const { Cell::new(false) };
 }
 
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
@@ -33,7 +35,7 @@ fn is_bar(h: HWND) -> bool {
 /// Explorer shows the taskbar again on its own (leaving a fullscreen app, minimizing one, display changes):
 /// hide it the moment that happens instead of waiting for the next refresh tick, so it never flashes.
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && !h.0.is_null() && HIDDEN.get() && is_bar(h) {
+    if obj == 0 && !h.0.is_null() && HIDDEN.get() && !TEMP_SHOW.get() && is_bar(h) {
         let _ = ShowWindowAsync(h, SW_HIDE);
     }
 }
@@ -156,6 +158,58 @@ pub fn hide() {
     }
     HIDDEN.set(true);
     watch(main);
+}
+
+/// Temporarily make Explorer's taskbar available to UI Automation without showing it on screen. Windows 11
+/// exposes the native tray overflow and input indicator only while the taskbar window is visible, so when
+/// WinOriel hides the taskbar we move it off-screen for the callback and restore it immediately after.
+pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
+    struct Restore {
+        bar: HWND,
+        rect: windows::Win32::Foundation::RECT,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = ShowWindow(self.bar, SW_HIDE);
+                let _ = SetWindowPos(
+                    self.bar,
+                    HWND::default(),
+                    self.rect.left,
+                    self.rect.top,
+                    self.rect.right - self.rect.left,
+                    self.rect.bottom - self.rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            TEMP_SHOW.set(false);
+        }
+    }
+    let (bar, _) = explorer_taskbar()?;
+    unsafe {
+        if IsWindowVisible(bar).as_bool() {
+            return Some(f(bar));
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(bar, &mut rect).is_err() {
+            return None;
+        }
+        TEMP_SHOW.set(true);
+        let restore = Restore { bar, rect };
+        let _ = SetWindowPos(
+            bar,
+            HWND::default(),
+            -6000,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+        let out = f(bar);
+        drop(restore);
+        Some(out)
+    }
 }
 
 /// Explorer re-shows the taskbar after restarts or display changes.
