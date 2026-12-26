@@ -117,6 +117,8 @@ pub enum Act {
     /// restore these minimized windows (back to front) and bring `front` forward
     Restore { front: HWND, minimized: Vec<HWND> },
     OpenSettings,
+    /// The capsule gear slot: open Settings or close it when it is already open.
+    ToggleSettings,
     OpenLaunchpad,
     /// the Windows 11 Start button was clicked: ask Windows to open the Start panel
     OpenStart,
@@ -2159,6 +2161,10 @@ impl Dock {
                             capsule::StatusAction::ToggleImeMode => {
                                 self.wake();
                                 return Some(Act::ToggleImeMode);
+                            }
+                            capsule::StatusAction::OpenSettings => {
+                                self.wake();
+                                return Some(Act::ToggleSettings);
                             }
                             capsule::StatusAction::Flyout(kind) => {
                                 if let Some((right, top)) = self.status_flyout_anchor(kind) {

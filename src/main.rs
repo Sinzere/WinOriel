@@ -197,6 +197,7 @@ impl App {
         match a {
             Act::Quit => return false,
             Act::OpenSettings => self.open_settings(),
+            Act::ToggleSettings => self.toggle_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
             Act::OpenStart => winkey::open_start(),
             Act::ToggleImeMode => {
@@ -364,6 +365,17 @@ impl App {
 
     /// The Settings panel, centred near the top of the screen. It stays up until closed with Esc or a click
     /// outside, so the dock can be watched while sliders move.
+    fn toggle_settings(&mut self) {
+        let open = self.win.as_ref().is_some_and(|w| !self.win_widgets && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(w.hwnd).as_bool() });
+        if open {
+            if let Some(mut w) = self.win.take() {
+                w.close();
+            }
+        } else {
+            self.open_settings();
+        }
+    }
+
     fn open_settings(&mut self) {
         if let Some(w) = self.win.as_mut().filter(|_| !self.win_widgets) {
             return w.raise();

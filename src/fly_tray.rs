@@ -40,7 +40,9 @@ impl TrayFly {
 
     fn draw_win(&mut self, ui: &mut Ui) -> f32 {
         let mut shown = Vec::new();
+        let mut hover_tip: Option<(f32, f32, String)> = None;
         const WCELL: f32 = 38.0;
+        let hot = self.hot;
         let h = tray::with_icons(|icons| {
             let now = Instant::now();
             let visible: Vec<&tray::Icon> = icons.map(|v| v.iter().filter(|i| i.visible(now)).collect()).unwrap_or_default();
@@ -64,11 +66,30 @@ impl TrayFly {
                         ui.image(img, cx + (WCELL - 20.0) / 2.0, cy + (WCELL - 20.0) / 2.0, 20.0, 20.0);
                     }
                     shown.push((ic.hwnd, ic.uid));
+                    if hot == Some(id) {
+                        let tip = ic.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| ic.name.clone());
+                        if !tip.is_empty() {
+                            hover_tip = Some((cx, cy, tip));
+                        }
+                    }
                 }
                 visible.len().div_ceil(5) as f32 * WCELL
             }
         });
         self.shown = shown;
+        // Floating name tooltip above the hovered cell, painted last on top of neighbours. Never registers a
+        // hit spot, so a click where the bubble overlaps still reaches the icon underneath it.
+        if let Some((cx, cy, tip)) = hover_tip {
+            let th = 23.0;
+            let tw = (ui.text_w(&tip, 11.5, 500) + 16.0).min(ui.w);
+            let tx = (cx + WCELL / 2.0 - tw / 2.0).clamp(0.0, (ui.w - tw).max(0.0));
+            // At most 18 DIP above content top so it stays inside the window's 21 DIP top shadow/padding margin.
+            let ty = (cy - th - 3.0).max(-(crate::flyout::MARGIN + 5.0));
+            ui.fill(tx + 1.0, ty + 2.0, tw, th, 4.0, (0, 0, 0, 0x50));
+            ui.fill(tx, ty, tw, th, 4.0, (0x1E, 0x1E, 0x22, 0xFC));
+            ui.outline(tx, ty, tw, th, 4.0, 1.0, white(0x2E));
+            ui.text_mid(tx + 8.0, ty + th / 2.0, &tip, 11.5, 500, white(0xF5), tw - 16.0);
+        }
         h
     }
 
@@ -105,7 +126,9 @@ impl Content for TrayFly {
 
     fn closing(&mut self) {
         if let Some(id) = self.hot.take() {
-            self.with_icon(id, |ic| tray::send_mouse(ic, NIN_POPUPCLOSE));
+            if !self.win_style {
+                self.with_icon(id, |ic| tray::send_mouse(ic, NIN_POPUPCLOSE));
+            }
         }
         tray::stop();
     }
@@ -186,7 +209,7 @@ impl Content for TrayFly {
         }
         if let Some(old) = self.hot {
             self.with_icon(old, |ic| {
-                if ic.version >= 4 {
+                if ic.version >= 4 && !self.win_style {
                     tray::send_mouse(ic, NIN_POPUPCLOSE);
                 }
             });
@@ -195,7 +218,9 @@ impl Content for TrayFly {
         if let Some(new) = id {
             self.with_icon(new, |ic| {
                 tray::send_mouse(ic, WM_MOUSEMOVE);
-                if ic.version >= 4 {
+                // In the capsule's self-drawn overflow we draw our own clean name tooltip; forwarding
+                // NIN_POPUPOPEN too would pop a second native balloon at an arbitrary screen position.
+                if ic.version >= 4 && !self.win_style {
                     tray::send_mouse(ic, NIN_POPUPOPEN);
                 }
             });

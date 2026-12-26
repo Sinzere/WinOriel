@@ -75,19 +75,19 @@ pub enum StatusSlot {
 pub enum StatusAction {
     Flyout(crate::menubar::Extra),
     ToggleImeMode,
+    OpenSettings,
 }
 
 impl StatusSlot {
     pub fn extra(self) -> Option<crate::menubar::Extra> {
         Some(match self {
-            StatusSlot::ImeMode | StatusSlot::KeyboardLayout => return None,
+            StatusSlot::ImeMode | StatusSlot::KeyboardLayout | StatusSlot::ControlCenter => return None,
             StatusSlot::Tray => crate::menubar::Extra::Tray,
             StatusSlot::Ai => crate::menubar::Extra::Ai,
             StatusSlot::Battery => crate::menubar::Extra::Battery,
             StatusSlot::Wifi => crate::menubar::Extra::Wifi,
             StatusSlot::Apps => crate::menubar::Extra::Launchpad,
             StatusSlot::Search => crate::menubar::Extra::Spotlight,
-            StatusSlot::ControlCenter => crate::menubar::Extra::ControlCenter,
             StatusSlot::Calendar => crate::menubar::Extra::Calendar,
         })
     }
@@ -96,6 +96,8 @@ impl StatusSlot {
         match self {
             StatusSlot::ImeMode => StatusAction::ToggleImeMode,
             StatusSlot::KeyboardLayout => StatusAction::Flyout(crate::menubar::Extra::KeyboardLayout),
+            // The former Control Center slot now opens WinOriel's own Settings window.
+            StatusSlot::ControlCenter => StatusAction::OpenSettings,
             _ => StatusAction::Flyout(self.extra().unwrap()),
         }
     }
@@ -521,7 +523,7 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
             }
         }
         IconKind::Wifi => draw_net(pm, tf, left, cy, net),
-        IconKind::Cc => draw_cc(pm, tf, left, cy),
+        IconKind::Cc => draw_gear(pm, tf, left, cy),
         IconKind::Tray | IconKind::Ime | IconKind::Apps | IconKind::Search => {}
     }
 }
@@ -644,18 +646,14 @@ fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32) 
     }
 }
 
-fn draw_cc(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32) {
-    // Windows 11 quick settings: two horizontal sliders with round thumbs.
-    let w = 17.0;
-    let rows = [(cy - 4.2, x + 6.2), (cy + 4.2, x + 11.4)];
-    for (y, kx) in rows {
-        if let Some(p) = gfx::rrect(x, y - 0.75, w, 1.5, 0.75) {
-            fill(pm, &p, tf, Color::from_rgba8(255, 255, 255, 0xCC));
-        }
-        if let Some(c) = PathBuilder::from_circle(kx, y, 2.5) {
-            fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 255));
-        }
-    }
+fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32) {
+    // Segoe Fluent Icons gear centred in the 17 DIP slot (same visual size as neighbouring icons).
+    let Some(pix) = gfx::smooth_text("\u{E713}", Font { face: gfx::ICONS, px: 30, weight: 400 }) else { return };
+    let s = 15.0 / pix.height() as f32;
+    let w = pix.width() as f32 * s;
+    let gx = x + (17.0 - w) / 2.0;
+    let paint = PixmapPaint { opacity: 0.96, ..Default::default() };
+    pm.draw_pixmap(0, 0, pix.as_ref(), &paint, tf.pre_translate(gx, cy - 7.5).pre_scale(s, s), None);
 }
 
 /// Paint the near-black translucent capsule background for `[x, y, w, h]` in DIPs through `base`.
@@ -936,6 +934,8 @@ mod tests {
         assert_eq!(hit_layout, Some(StatusSlot::KeyboardLayout));
         assert_eq!(hit_layout.unwrap().action(), StatusAction::Flyout(crate::menubar::Extra::KeyboardLayout));
         assert_eq!(StatusSlot::Tray.action(), StatusAction::Flyout(crate::menubar::Extra::Tray));
+        assert_eq!(StatusSlot::ControlCenter.action(), StatusAction::OpenSettings);
+        assert_eq!(StatusSlot::ControlCenter.extra(), None);
     }
 
     #[test]
