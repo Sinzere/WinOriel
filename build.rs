@@ -10,7 +10,7 @@ use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
 const PRODUCT: &str = "WinOriel";
-const DESCRIPTION: &str = "WinOriel - macOS-style dock and menu bar for Windows";
+const DESCRIPTION: &str = "WinOriel";
 const COMPANY: &str = "Jayson Christopher Lim";
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
 
