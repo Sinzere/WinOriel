@@ -648,6 +648,53 @@ pub fn approach(v: f64, target: f64, k: f64) -> f64 {
     if (target - v).abs() < 0.002 { target } else { v }
 }
 
+/// Smooth capsule geometry step (returns true once settled on target). `snap` initializes without motion.
+fn step_smooth_geom(cur: &mut f64, target: f64, k: f64, snap: bool) -> bool {
+    if snap {
+        *cur = target;
+        return true;
+    }
+    let mut v = approach(*cur, target, k);
+    if (target - v).abs() < 0.05 {
+        v = target;
+    }
+    let done = v == target;
+    *cur = v;
+    done
+}
+
+fn step_xy_boxes(cur: &mut Vec<(f64, f64)>, target: &[(f64, f64)], k: f64, snap: bool) -> bool {
+    if snap || cur.len() != target.len() {
+        *cur = target.to_vec();
+        return true;
+    }
+    let mut all = true;
+    for (c, t) in cur.iter_mut().zip(target) {
+        all &= step_smooth_geom(&mut c.0, t.0, k, false);
+        all &= step_smooth_geom(&mut c.1, t.1, k, false);
+    }
+    all
+}
+
+fn step_status_boxes(
+    cur: &mut Vec<(Option<capsule::StatusSlot>, f64, f64)>,
+    target: &[(Option<capsule::StatusSlot>, f64, f64)],
+    k: f64,
+    snap: bool,
+) -> bool {
+    if snap || cur.len() != target.len() {
+        *cur = target.to_vec();
+        return true;
+    }
+    let mut all = true;
+    for (c, t) in cur.iter_mut().zip(target) {
+        c.0 = t.0; // slot identity follows the item order; position and width glide
+        all &= step_smooth_geom(&mut c.1, t.1, k, false);
+        all &= step_smooth_geom(&mut c.2, t.2, k, false);
+    }
+    all
+}
+
 /// Primary screen size in DIPs and its scale. Read fresh each time: monitors come and go.
 pub fn primary_screen() -> (f64, f64, f64) {
     Display::primary().dimensions()
@@ -707,6 +754,9 @@ pub struct Dock {
     status_w: f64,
     resource_left: f64,
     resource_w: f64,
+    /// Currently displayed (animated) item `(slot, x, w)` boxes: drawing, hit test and anchors all read this.
+    status_item_boxes: Vec<(Option<capsule::StatusSlot>, f64, f64)>,
+    resource_item_boxes: Vec<(f64, f64)>,
     status_hover: Option<capsule::StatusSlot>,
     stats: SystemStats,
     stats_sampler: Sampler,
@@ -787,7 +837,7 @@ impl Dock {
         if mx < self.status_left || mx > self.status_left + self.status_w || my < py - 4.0 || my > py + ph + 4.0 {
             return None;
         }
-        capsule::status_slot_at(&self.stats, &self.status_options(), self.net, self.dpi, mx - self.status_left)
+        capsule::slot_at_in_boxes(&self.status_item_boxes, mx - self.status_left)
     }
 
     /// Screen-px anchor `(right, top)` of a status capsule item, for flyouts opening above the taskbar.
@@ -808,11 +858,17 @@ impl Dock {
             BarExtra::Settings => return None,
         };
         let dpi = self.dpi;
-        let slots = capsule::status_slots(&self.stats, &self.status_options(), self.net, dpi);
-        let (_, sx, sw) = slots.into_iter().find(|(s, _, _)| *s == slot)?;
+        let sr = match capsule::slot_right_in_boxes(&self.status_item_boxes, slot) {
+            Some(r) => r,
+            None => {
+                let slots = capsule::status_slots(&self.stats, &self.status_options(), self.net, dpi);
+                let (_, sx, sw) = slots.into_iter().find(|(s, _, _)| *s == slot)?;
+                sx + sw
+            }
+        };
         let (_, py, _, _) = self.plate_box();
         let (ox, oy) = self.slide_offset();
-        let right = ((self.win_x() + self.status_left + sx + sw + ox) * dpi).round() as i32;
+        let right = ((self.win_x() + self.status_left + sr + ox) * dpi).round() as i32;
         let top = ((self.win_y() + py + oy) * dpi).round() as i32 - (4.0 * dpi).round() as i32;
         Some((right, top))
     }
@@ -998,7 +1054,7 @@ impl Dock {
             hwnd, cfg, display, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, plate_base: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
-            plate_w: 0.0, app_plates: [(0.0, 0.0); APP_CAPSULE_PLATES], status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
+            plate_w: 0.0, app_plates: [(0.0, 0.0); APP_CAPSULE_PLATES], status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_item_boxes: Vec::new(), resource_item_boxes: Vec::new(), status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
             fullscreen: false, fs_edge_since: None,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
             hide: 0.0, peek_until: now, last_near: now,
@@ -2727,6 +2783,26 @@ impl Dock {
         let side = edge.vertical();
         let span = if side { self.win_h } else { self.win_w };
         let pointer = self.along(mx, my);
+        // Glide capsule pill widths and inner item positions toward their targets; hit tests and drawing
+        // both read these eased boxes so content-length changes never teleport buttons under the cursor.
+        let mut geom_settled = true;
+        let target_resource_w = if capsule_mode { self.resource_width_now() } else { 0.0 };
+        if capsule_mode {
+            let k_geom = self.cfg.ease(dt, 20.0, 1.0);
+            let target_status_w = self.status_width_now();
+            let target_sb = capsule::status_item_boxes(&self.stats, &self.status_options(), self.net, self.dpi);
+            let target_rb = capsule::resource_item_boxes(&self.stats, self.dpi);
+            let snap = self.status_item_boxes.is_empty();
+            if snap {
+                self.status_w = target_status_w;
+                self.resource_w = target_resource_w;
+            } else {
+                geom_settled &= step_smooth_geom(&mut self.status_w, target_status_w, k_geom, false);
+                geom_settled &= step_smooth_geom(&mut self.resource_w, target_resource_w, k_geom, false);
+            }
+            geom_settled &= step_status_boxes(&mut self.status_item_boxes, &target_sb, k_geom, snap);
+            geom_settled &= step_xy_boxes(&mut self.resource_item_boxes, &target_rb, k_geom, snap);
+        }
         if capsule_mode {
             let (_, py, _, ph) = self.plate_box();
             let hover = if self.hide < 0.5 && my >= py && my <= py + ph {
@@ -2744,9 +2820,9 @@ impl Dock {
         let plate_top = plate_bottom - plate_h;
         let tallest = self.items.iter().map(|i| i.size).fold(b, f64::max);
         let (px0, _, pw0, _) = self.plate_box();
-        let status_w = if capsule_mode { self.status_width_now() } else { 0.0 };
-        let resource_w = if capsule_mode { self.resource_width_now() } else { 0.0 };
-        let res_gap = if resource_w > 1.0 { capsule::CAPSULE_GAP } else { 0.0 };
+        let status_w = if capsule_mode { self.status_w } else { 0.0 };
+        let resource_w = if capsule_mode { self.resource_w } else { 0.0 };
+        let res_gap = if capsule_mode && target_resource_w > 1.0 { capsule::CAPSULE_GAP } else { 0.0 };
         let (hover_l, hover_r) = if capsule_mode {
             (self.plate_left, self.plate_left + self.plate_w + res_gap + resource_w + capsule::CAPSULE_GAP + status_w)
         } else {
@@ -2791,7 +2867,7 @@ impl Dock {
         let mut x = rest_left + pad;
         let r = b * 2.9;
         let (k, kp) = (self.cfg.ease(dt, 17.0, self.cfg.magnify_speed), self.cfg.ease(dt, 9.0, 1.0));
-        let mut settled = !self.dragging && self.pressed.is_none();
+        let mut settled = !self.dragging && self.pressed.is_none() && geom_settled;
         let fg = unsafe { GetForegroundWindow() };
         let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
         for (idx, it) in self.items.iter_mut().enumerate() {
@@ -3108,6 +3184,14 @@ impl Dock {
             k.push(f(left));
             k.push(f(width));
         }
+        for &(_, x, w) in &self.status_item_boxes {
+            k.push(f(x));
+            k.push(f(w));
+        }
+        for &(x, w) in &self.resource_item_boxes {
+            k.push(f(x));
+            k.push(f(w));
+        }
         for it in &self.items {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
@@ -3274,11 +3358,23 @@ impl Dock {
                 capsule::draw_capsule(&mut pm, base, left as f32, pt, width as f32, phgt);
             }
         }
+        let resource_pos = self.resource_item_boxes.clone();
+        let status_pos: Vec<(f64, f64)> = self.status_item_boxes.iter().map(|(_, x, w)| (*x, *w)).collect();
         if resource_w > 1.0 {
-            capsule::draw_resource_capsule(&mut pm, base, resource_left as f32, pt, phgt, &stats, dpi);
+            let rect = capsule::CapsuleRect { x: resource_left as f32, y: pt, w: resource_w as f32, h: phgt };
+            capsule::draw_resource_capsule(&mut pm, base, rect, &stats, dpi, &resource_pos);
         }
         if status_w > 1.0 {
-            capsule::draw_status_capsule(&mut pm, base, status_left as f32, pt, phgt, &stats, &status_opts, net, dpi, status_hover);
+            let paint = capsule::StatusCapsulePaint {
+                rect: capsule::CapsuleRect { x: status_left as f32, y: pt, w: status_w as f32, h: phgt },
+                stats: &stats,
+                opts: &status_opts,
+                net,
+                dpi,
+                hover: status_hover,
+                pos: &status_pos,
+            };
+            capsule::draw_status_capsule(&mut pm, base, &paint);
         }
 
         // hover / press highlight behind the icon, like the Windows taskbar button
@@ -4132,6 +4228,46 @@ fn dot_dark_on(px: &[u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, was_dark: bo
 }
 
 
+
+#[cfg(test)]
+mod capsule_geom_anim_tests {
+    use super::{step_status_boxes, step_xy_boxes, capsule};
+    use capsule::StatusSlot;
+
+    #[test]
+    fn status_boxes_glide_smoothly_and_converge_to_target() {
+        let mut cur: Vec<(Option<StatusSlot>, f64, f64)> = vec![
+            (Some(StatusSlot::Wifi), 100.0, 17.0),
+            (Some(StatusSlot::Calendar), 130.0, 90.0),
+        ];
+        let target = vec![
+            (Some(StatusSlot::Wifi), 100.0, 17.0),
+            (Some(StatusSlot::Calendar), 142.0, 106.0),
+        ];
+        let k = 0.27;
+        assert!(!step_status_boxes(&mut cur, &target, k, false));
+        // First frame moved only a fraction of the 12 DIP jump, never teleported.
+        assert!(cur[1].1 > 130.0 && cur[1].1 < 135.0);
+        let mut frames = 1;
+        while !step_status_boxes(&mut cur, &target, k, false) {
+            frames += 1;
+            assert!(frames < 300, "geometry animation must converge");
+        }
+        assert_eq!(cur, target);
+        // Item count change snaps indices cleanly and is settled in one step.
+        let short = vec![(Some(StatusSlot::Wifi), 100.0, 17.0)];
+        assert!(step_status_boxes(&mut cur, &short, k, false));
+        assert_eq!(cur, short);
+    }
+
+    #[test]
+    fn resource_boxes_animate_width_and_position() {
+        let mut cur = vec![(10.0, 30.0)];
+        let target = vec![(22.0, 42.0)];
+        assert!(!step_xy_boxes(&mut cur, &target, 0.2, false));
+        assert!(cur[0].0 > 10.0 && cur[0].0 < 22.0 && cur[0].1 > 30.0 && cur[0].1 < 42.0);
+    }
+}
 
 #[cfg(test)]
 mod glass_key_tests {
