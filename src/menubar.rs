@@ -91,6 +91,7 @@ pub enum Extra {
     Settings,
     Launchpad,
     Spotlight,
+    KeyboardLayout,
 }
 
 impl Extra {
@@ -877,6 +878,7 @@ impl MenuBar {
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
+            Extra::KeyboardLayout => return None,
         };
         self.slots.iter().find(|s| s.item == item).map(|s| (self.px(s.x), self.px(s.x + s.w)))
     }

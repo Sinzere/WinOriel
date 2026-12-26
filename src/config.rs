@@ -537,6 +537,7 @@ impl Config {
     /// Mirror the native Windows taskbar pinned shortcuts into the capsule taskbar. Previously imported Windows
     /// pins are replaced with the current set (so stale pins do not linger and new pins appear), while WinOriel-only
     /// pins stay. Duplicates are merged using native shortcut identity (AUMID, normalized target exe and profile).
+    #[allow(dead_code)]
     pub fn sync_windows_taskbar_pins(&mut self) -> bool {
         let Some(specs) = crate::shell::taskbar_pin_specs() else { return false };
         let extras: Vec<String> = self.pinned.iter().filter(|p| !crate::shell::is_taskbar_pin_spec(p)).cloned().collect();
@@ -711,6 +712,31 @@ fn merge_taskbar_pins(pinned: &[String], shortcuts: &[String]) -> Vec<String> {
     merge_taskbar_pins_with(pinned, shortcuts, pin_identity)
 }
 
+/// Runtime capsule mirror: the native taskbar shortcuts in their display order, using a matching existing user
+/// pin spec when its app identity matches (so Explorer keeps its AppsFolder identity and running-window match).
+/// Never writes back to the config.
+pub fn mirror_taskbar_pins(pinned: &[String], shortcuts: &[String]) -> Vec<String> {
+    mirror_taskbar_pins_with(pinned, shortcuts, pin_identity)
+}
+
+fn mirror_taskbar_pins_with(pinned: &[String], shortcuts: &[String], ident: impl Fn(&str) -> PinKey) -> Vec<String> {
+    let keys: Vec<_> = pinned.iter().map(|p| ident(p)).collect();
+    let mut out = Vec::new();
+    for s in shortcuts {
+        let sk = ident(s);
+        let spec = pinned
+            .iter()
+            .enumerate()
+            .find(|(i, _)| same_identity(&sk, &keys[*i]))
+            .map(|(_, p)| p.clone())
+            .unwrap_or_else(|| s.clone());
+        if !out.iter().any(|p: &String| p.eq_ignore_ascii_case(&spec)) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
 fn merge_taskbar_pins_with(pinned: &[String], shortcuts: &[String], ident: impl Fn(&str) -> PinKey) -> Vec<String> {
     let keys: Vec<_> = pinned.iter().map(|p| ident(p)).collect();
     let shortcut_keys: Vec<_> = shortcuts.iter().map(|s| ident(s)).collect();
@@ -882,6 +908,30 @@ mod tests {
             "winoriel:apps".to_string(),
             r"C:\Tools\notes.exe".to_string(),
         ]);
+    }
+
+    #[test]
+    fn runtime_mirror_follows_native_order_and_reuses_matching_specs() {
+        let pinned = vec![
+            "winoriel:apps".to_string(),
+            r"shell:AppsFolder\Explorer".to_string(),
+            r"C:\Pins\Chrome.lnk".to_string(),
+            r"C:\Pins\Missing.lnk".to_string(),
+        ];
+        let shortcuts = vec![r"C:\Pins\Chrome.lnk".to_string(), r"C:\Pins\File Explorer.lnk".to_string()];
+        let ident = |s: &str| -> PinKey {
+            let l = s.to_lowercase();
+            if l == "winoriel:apps" { return (None, None, None, Some("apps".into())); }
+            if l == r"shell:appsfolder\explorer" || l.ends_with("file explorer.lnk") {
+                return (Some("explorer".into()), None, None, None);
+            }
+            if l.ends_with("chrome.lnk") { return (Some("chrome".into()), None, None, None); }
+            (None, Some(l), None, None)
+        };
+        assert_eq!(
+            mirror_taskbar_pins_with(&pinned, &shortcuts, ident),
+            vec![r"C:\Pins\Chrome.lnk".to_string(), r"shell:AppsFolder\Explorer".to_string()]
+        );
     }
 
     #[test]

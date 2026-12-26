@@ -1,0 +1,25 @@
+%% WinOriel 系统语境图（C4-like）
+%% 行号依据：src/main.rs:899-1018, src/config.rs:229-241, src/claude_oauth.rs:77-105
+flowchart LR
+  User[用户桌面 / 鼠标键盘] -->|Win32 消息 / 钩子 / 拖放| App[winoriel.exe<br/>单一 UI 进程]
+
+  subgraph AppBox[winoriel.exe 内部]
+    UI[主线程事件循环<br/>App::handle / Dock::frame]
+    Workers[后台线程<br/>捕获 / 网络 / 采样 / 预览 / 更新]
+    UI <-->|thread_local EVENTS<br/>后台先 PostMessage WM_APP| Workers
+  end
+
+  App --> UI
+  App --> Workers
+
+  App -->|隐藏/恢复 Shell_TrayWnd<br/>AppBar 预留| Explorer[Explorer / Windows Shell]
+  App -->|Win32 / WinRT / COM / TSF| WinOS[Windows 11 系统 API<br/>GDI, DWM, D3D11, DirectComposition, WGC, WinHTTP, WMI, Wi-Fi/BT]
+  App -->|读写 JSON + 日志 + 快照| Config[%APPDATA%\\WinOriel\\<br/>config.json / panic.log / hang.log]
+  App -->|只读日志| LocalLogs[Claude Code / Codex 本地日志<br/>%USERPROFILE%\\.claude 等]
+  App -->|动态加载 winsqlite3.dll| NotifDB[(Action Center<br/>wpndatabase.db)]
+  App -->|nvml.dll 可选| NVML[NVIDIA NVML]
+  App -->|HTTPS 仅以下三类| Net((网络))
+  Net -->|UpdateCheck 默认开| GitHub[api.github.com / github.com]
+  Net -->|ClaudeUsageOAuth 开启时| Anthropic[api.anthropic.com]
+  Net -->|添加天气组件时| OpenMeteo[open-meteo.com]
+  App -->|Spotlight Web 搜索点击| Google[google.com/search]

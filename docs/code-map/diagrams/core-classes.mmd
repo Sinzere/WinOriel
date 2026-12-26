@@ -1,0 +1,267 @@
+%% WinOriel 核心类型 UML 类图
+%% 依据：src/main.rs:71-153, src/dock.rs:80-127,538-637, src/flyout.rs:100-133,510-594,666, src/menubar.rs:50-152,440, src/config.rs:6-121, src/widget_cfg.rs:126-146, src/system_stats.rs:32-51,83, src/capsule.rs:45-95
+
+classDiagram
+  class App {
+    -Dock dock
+    -Vec~Dock~ secondary
+    -Option~Genie~ genie
+    -Option~MenuBar~ bar
+    -Option~Flyout~ fly
+    -Option~Flyout~ win
+    -bool win_widgets
+    -bool fullscreen
+    -Option~isize~ fs_window
+    -bool bar_away
+    -Option~u32~ explorer_pid
+    -boolArray4 started
+    +handle(Ev e) bool
+    +on_settings(Change ch) bool
+    +reconcile_displays()
+    +sync_config(HWND source, bool relayout)
+  }
+
+  class Ev {
+    <<enumeration>>
+    Dock(HWND, DockEv)
+    Genie(GenieEv)
+    Bar(BarEv)
+    Fly(isize, FlyEv)
+    Foreground(isize)
+    MinimizeStart(isize)
+    MoveSizeEnd(isize)
+    Settings(Change)
+    Spotlight
+  }
+
+  class Dock {
+    +HWND hwnd
+    +Config cfg
+    +Display display
+    +bool config_dirty
+    -Shell shell
+    -Vec~Item~ items
+    -HashMap icons
+    -Vec~u64~ drawn
+    -Backdrop backdrop
+    -u64 backdrop_gen
+    -Option~Pixmap~ over
+    -Option~GlassLayer~ glass_layer
+    -SystemStats stats
+    -Sampler stats_sampler
+    -Net net
+    -bool awake
+    +handle(DockEv e) Option~Act~
+    +update_config(f) Config
+    +settings_changed(old, relayout)
+    +apply_display()
+    +frame()
+  }
+
+  class DockEv {
+    <<enumeration>>
+    Wake / Down / Up / RightUp / MiddleUp
+    Refresh / DisplayChanged / DisplaySettled
+    Edge / Toasts / Wallpaper / Backdrop*
+    DragFiles / DropFiles
+    FanPick
+  }
+
+  class Act {
+    <<enumeration>>
+    Quit / Fullscreen
+    Minimize(fg, wins)
+    Restore(front, minimized)
+    OpenSettings / OpenLaunchpad / OpenStart
+    ToggleImeMode
+    Flyout(BarExtra, right, top)
+  }
+
+  class Config {
+    +Vec~String~ pinned
+    +f64 icon_size / magnify / dock_gap
+    +String dock_position / dock_style
+    +bool hide_taskbar / menu_bar / genie / ...
+    +Map~String,Value~ icon_overrides
+    +Vec~Value~ recent
+    +Option~u64~ claude_limit_5h
+    -Map~String,Value~ extra
+    +load() Config
+    +save()
+    +sync_windows_taskbar_pins() bool
+  }
+
+  class WidgetCfg {
+    +Vec~Tile~ tiles
+    +usize columns
+    +f32 scale
+    +String glass
+    +String position
+    +OptionOffset offset
+    +from_config(root) WidgetCfg
+    +to_value() Value
+    +save()
+    +pack()
+  }
+
+  class MenuBar {
+    +HWND hwnd
+    +MenuBar start()
+    +handle(BarEv e) Option~BarAct~
+    +set_option(BarOpt, bool)
+    +set_open_extra(Option~Extra~)
+  }
+
+  class BarEv {
+    <<enumeration>>
+    UpdateDone / Move / Leave / Up / RightUp
+    Timer / AppBar / Display / Wallpaper
+  }
+
+  class BarAct {
+    <<enumeration>>
+    Quit / Restart / ToggleAutoHide / Fullscreen
+    Option(BarOpt, bool)
+    Flyout(Extra, right, top)
+    OpenSettings
+  }
+
+  class Extra {
+    <<enumeration>>
+    Tray / Ai / Battery / Wifi / ControlCenter
+    Calendar / Settings / Launchpad / Spotlight
+    KeyboardLayout
+  }
+
+  class Flyout {
+    +HWND hwnd
+    +Extra kind
+    -Box~dyn Content~ content
+    -Vec~Spot~ spots
+    -Option~Surface~ surface
+    +open(kind, content, right, top, dpi) Flyout
+    +handle(FlyEv e) Option~Cmd~
+    +anim_tick()
+  }
+
+  class Content {
+    <<interface>>
+    +width() f32
+    +padding() (f32,f32)
+    +draw(Ui) f32
+    +click(id, fx) Cmd
+    +key(vk) Cmd
+    +data()
+    +closing()
+  }
+
+  class Cmd {
+    <<enumeration>>
+    None / Close
+    Launch(String)
+    OpenWifi / Pin(String) / Copy(String)
+    Minimize / Zoom / Settings
+  }
+
+  class FlyEv {
+    <<enumeration>>
+    Move / Leave / Down / Up / RightUp
+    Wheel / HWheel / Char / Key
+    Deactivated / Tick / Data
+  }
+
+  class Settings {
+    +Settings new(Config)
+    +set_started([bool;4])
+  }
+
+  class FlySettingsKey {
+    <<enumeration>>
+    Key: 49 variants
+  }
+
+  class Change {
+    <<enumeration>>
+    Set(Key, f64, bool)
+    ResetAnimations / ResetAll
+    Restart / OpenConfig / Open / EditWidgets(usize)
+  }
+
+  class SystemStats {
+    +Option~f32~ cpu_percent / mem_*
+    +Option~BatteryStatus~ battery
+    +ClockInfo clock
+    +InputMethod input_method
+  }
+
+  class InputMethod {
+    +Option~String~ mode
+    +String layout
+    +u32 lang
+    +Option~u32~ conversion
+  }
+
+  class CapsuleStatusSlot {
+    <<enumeration>>
+    Tray / ImeMode / KeyboardLayout
+    Ai / Battery / Wifi / Apps
+    Search / ControlCenter / Calendar
+  }
+
+  class StatusAction {
+    <<enumeration>>
+    Flyout(Extra)
+    ToggleImeMode
+  }
+
+  class Genie {
+    +Genie new()
+    +start()
+    +minimize_from_dock(fg, wins, icon, pour)
+    +restore(front, minimized, icon, pour)
+    +handle(GenieEv)
+    +frame()
+  }
+
+  class Shell {
+    +AppWindow appWindows
+    +Shell shellState
+    +launch(target)
+    +new_window_plan(...) OptionNewWindow
+    +icon(spec, max_px) OptionPixmap
+    +taskbar_pin_specs() OptionVecString
+  }
+
+  App o-- Ev : 主线程队列
+  App *-- Dock : dock
+  App *-- "0..*" Dock : secondary
+  App *-- MenuBar : bar?
+  App *-- Flyout : fly? / win?
+  App *-- Genie : genie?
+  Dock *-- Config : cfg
+  Dock *-- SystemStats : stats
+  Dock *-- "0..*" Item : items
+  Dock o-- Shell : shell
+  Dock ..> DockEv : handle()
+  Dock ..> Act : returns
+  MenuBar ..> BarEv : handle()
+  MenuBar ..> BarAct : returns
+  MenuBar ..> Extra
+  Flyout o-- Content : content
+  Flyout ..> FlyEv : handle()
+  Flyout ..> Cmd : returns
+  Settings ..|> Content : impl
+  FlySettingsKey ..> Change
+  Change ..> Config : apply()
+  Config ..> WidgetCfg : Widgets key
+  WidgetCfg ..> Config : save_key("Widgets")
+  CapsuleStatusSlot ..> StatusAction
+  StatusAction ..> Extra : Flyout
+  SystemStats *-- InputMethod
+  Dock ..> CapsuleStatusSlot : status_slots()
+  Genie ..> Dock : icon slot / Pour
+  Shell ..> Config : pin specs / launch targets
+  Ev ..> DockEv
+  Ev ..> BarEv
+  Ev ..> FlyEv
+  Ev ..> Change

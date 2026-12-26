@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use tiny_skia::{IntSize, Pixmap};
-use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
+use windows::core::{w, Interface, BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, SIZE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HBITMAP};
@@ -152,6 +152,92 @@ pub fn is_taskbar_pin_spec(spec: &str) -> bool {
     lower.ends_with(".lnk") && lower.contains(r"\user pinned\taskbar\")
 }
 
+/// Read Taskband\Favorites, the binary list Windows keeps in native taskbar order.
+fn taskband_favorites() -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    const KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+    unsafe {
+        let mut len = 0u32;
+        if RegGetValueW(HKEY_CURRENT_USER, KEY, w!("Favorites"), RRF_RT_REG_BINARY, None, None, Some(&mut len)).is_err()
+            || len == 0
+            || len > 1_048_576
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if RegGetValueW(HKEY_CURRENT_USER, KEY, w!("Favorites"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).is_err() {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(buf)
+    }
+}
+
+/// Split Taskband\Favorites into its pinned-item payloads: each record is `00` + little-endian u32 length + payload.
+fn taskband_records(blob: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut records = Vec::new();
+    let mut off = 0usize;
+    while off + 5 <= blob.len() {
+        if blob[off] != 0 {
+            break;
+        }
+        let n = u32::from_le_bytes([blob[off + 1], blob[off + 2], blob[off + 3], blob[off + 4]]) as usize;
+        if n == 0 || off + 5 + n > blob.len() {
+            break;
+        }
+        records.push(&blob[off + 5..off + 5 + n]);
+        off += 5 + n;
+    }
+    (!records.is_empty()).then_some(records)
+}
+
+fn lower_u16(c: u16) -> u16 {
+    if c < 128 { (c as u8).to_ascii_lowercase() as u16 } else { c }
+}
+
+fn utf16_contains_ic(haystack: &[u8], needle: &str) -> bool {
+    let wanted: Vec<u16> = needle.encode_utf16().map(lower_u16).collect();
+    if wanted.is_empty() || haystack.len() < wanted.len() * 2 {
+        return false;
+    }
+    let span = wanted.len() * 2;
+    (0..=haystack.len() - span).any(|start| {
+        wanted.iter().enumerate().all(|(i, &want)| {
+            let got = u16::from_le_bytes([haystack[start + i * 2], haystack[start + i * 2 + 1]]);
+            lower_u16(got) == want
+        })
+    })
+}
+
+fn ordered_pins_from_records(records: &[&[u8]], shortcuts: &[String]) -> Vec<String> {
+    let mut used = vec![false; shortcuts.len()];
+    let mut out = Vec::with_capacity(records.len());
+    for record in records {
+        let found = shortcuts.iter().enumerate().find_map(|(i, path)| {
+            if used[i] {
+                return None;
+            }
+            let name = std::path::Path::new(path).file_name()?.to_str()?;
+            utf16_contains_ic(record, name).then_some(i)
+        });
+        if let Some(i) = found {
+            used[i] = true;
+            out.push(shortcuts[i].clone());
+        }
+    }
+    out
+}
+
+/// Taskbar shortcuts in their real native display order, read from Taskband\Favorites and matched to the
+/// `User Pinned\TaskBar\*.lnk` files. Runtime-only: callers must not write this order back to Config.Pinned.
+pub fn taskbar_ordered_pin_specs() -> Option<Vec<String>> {
+    let blob = taskband_favorites()?;
+    let records = taskband_records(&blob)?;
+    let shortcuts = taskbar_pin_specs()?;
+    let ordered = ordered_pins_from_records(&records, &shortcuts);
+    (ordered.len() == records.len() && !ordered.is_empty()).then_some(ordered)
+}
+
 /// Extract Chromium's explicitly selected profile directory from launch arguments.
 fn profile_directory(args: &str) -> Option<String> {
     let mut args = args.trim().chars().peekable();
@@ -180,6 +266,58 @@ fn profile_directory(args: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod taskband_tests {
+    use super::{ordered_pins_from_records, taskband_records};
+
+    fn record(payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0];
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn ordered_pins_follow_taskband_records_not_folder_order() {
+        let shortcuts = vec![
+            r"C:\Pins\Chrome.lnk".to_string(),
+            r"C:\Pins\Obsidian.lnk".to_string(),
+            r"C:\Pins\微信.lnk".to_string(),
+        ];
+        let mut p1 = vec![0xaa, 0xbb];
+        p1.extend(utf16("TaskBar"));
+        p1.extend(utf16("OBSIDIAN.LNK"));
+        let mut p2 = vec![0xcc];
+        p2.extend(utf16("微信.lnk"));
+        let mut p3 = vec![0xdd, 0xee, 0xff];
+        p3.extend(utf16("Chrome.lnk"));
+        let mut blob = Vec::new();
+        for p in [&p1, &p2, &p3] {
+            blob.extend(record(p));
+        }
+        blob.push(0xff); // the live value has a trailing byte after the last record
+        let records = taskband_records(&blob).unwrap();
+        assert_eq!(
+            ordered_pins_from_records(&records, &shortcuts),
+            vec![shortcuts[1].clone(), shortcuts[2].clone(), shortcuts[0].clone()]
+        );
+    }
+
+    #[test]
+    fn malformed_taskband_blob_is_rejected_for_fallback() {
+        assert!(taskband_records(&[]).is_none());
+        assert!(taskband_records(&[0, 1, 2, 3, 4]).is_none());
+        let mut bad = vec![0];
+        bad.extend(100u32.to_le_bytes());
+        bad.extend([1, 2]);
+        assert!(taskband_records(&bad).is_none());
+    }
 }
 
 #[cfg(test)]

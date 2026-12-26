@@ -16,6 +16,53 @@ This checkout is Ubuntu on WSL2. WSL compiles the exe. The process runs on the W
 - Under `cfg!(test)`, config and logs go to a temp dir `winoriel-test-<pid>`, so a test run does not overwrite a live config.
 - No telemetry. Network is limited to the GitHub update check, optional Open-Meteo weather, and optional Anthropic usage when `ClaudeUsageOAuth` is on.
 
+## 强制行为准则（必须遵守，违反任一条视为任务未完成）
+
+### 事故复盘：修改输入法时弄乱应用列表胶囊图标
+
+- 修改状态胶囊输入法指示器时，改动了共享的胶囊/状态槽位/帧缓存代码，但没有先重读 `docs/LESSONS.md` 并完整列出共享结构影响面。
+- 实机验证时反复用调试/发布 exe 直接启动在真实桌面上，对着真实的 `%APPDATA%\WinOriel\config.json` 测试；启动流程触发了现有的 `sync_windows_taskbar_pins` / `persist`，把 `Pinned` 重排并写回配置（配置文件的创建/写入时间落在验证期间）。
+- 验证时用盲坐标的合成鼠标点击状态胶囊和弹窗，没有把“非目标 UI 不得变化”当作硬性验收项；只检查状态胶囊截图，没有检查应用列表胶囊里每个图标的顺序、空白图标和 tooltip，最终出现空白/缺图标、`shell:AppsFolder\...` 原始路径 tooltip、顺序与预期不一致等回归。
+- 根因不是某个单点 bug，而是流程失控：没有环境隔离、没有真实配置备份/还原、没有改动前后全量截图对比、没有检查共享代码对非目标胶囊的副作用。
+
+### 1. 动手前
+
+- 修改 Dock、胶囊、图标、窗口预览、菜单栏布局前，必须先读 `docs/LESSONS.md` 和本文件。
+- 先执行 `git status` / `git diff` 确认基线，保留用户已有未提交改动；不得覆盖、回退或重排与本次任务无关的文件。
+- 写下本次允许修改的文件清单和禁止改动的区域；列出共享结构影响面（`Item`、状态槽位枚举、`frame_key`、`Pinned`/`Recent` 配置、图标缓存、几何计算等）。
+- 需求不明确时先停下来问用户，不自行假设行为。
+
+### 2. 真实环境隔离（硬约束）
+
+- 禁止把真实 `%APPDATA%\WinOriel\config.json` 当测试数据。任何会启动 WinOriel exe 的实机验证前，必须先备份 `config.json` 并记录 SHA-256；验证结束后逐字节比对并恢复原文件。
+- 必须预期启动/退出路径的副作用：`sync_windows_taskbar_pins` 会重排并保存 `Pinned`，`Recent`、`seen.json` 也可能变化。验证时必须显式核对配置差异，任何非预期变化都要还原。
+- 禁止用盲坐标的合成鼠标/键盘事件在真实桌面上乱点。实机交互验证只能用精确目标坐标，且必须避开应用列表胶囊的图标、拖拽区域、分隔条和右键菜单；不得点击/拖拽/升级/移除任何应用图标。
+- 停止正在运行的 WinOriel 前，先正常退出或用 `--restore` 恢复任务栏；禁止把强制杀进程当作常规测试步骤。验证完成后恢复桌面、任务栏、鼠标位置和应用运行状态。
+
+### 3. 改动隔离
+
+- 只改任务目标区域。新增状态胶囊项目不得改变应用列表胶囊的 `items` 顺序、图标解析、缓存、命中、悬停或 `frame_key` 语义；共享代码改动必须有明确必要性。
+- 不顺手重构共享枚举、布局、图标加载/缓存和配置迁移逻辑；新增枚举变体必须补全所有穷尽 `match`。
+- 新增影响绘制的状态必须纳入 `frame_key`，并保持 `backdrop_gen` 始终是最后一项（`render_capsule` 依赖 `pop()`，经典模式依赖 `only_backdrop` 假设）。
+- 修改胶囊几何、槽位顺序或宽度时，同步检查并测试：绘制、点击命中、悬停、飞窗锚点、自动隐藏、`fit_window`、`frame_key`、资源/状态胶囊宽度及窗口预留。
+- 不通过修改用户配置来“修复”显示问题；配置加载/保存必须保留未知键，运行时显示与持久化分开。
+
+### 4. 完成前验收（缺一不可）
+
+1. `cargo test --locked --target x86_64-pc-windows-gnu` 全部通过。
+2. `cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets` 不新增告警。
+3. 实机验证必须做**改动前后截图对比**，逐一检查三块胶囊：应用列表胶囊（每个图标的顺序、图标、名称/tooltip、运行点、无空白槽位、无重复/错位、无 `shell:AppsFolder\` 原始路径）、资源胶囊、状态胶囊（含新增区域）。只测新功能不算验收。
+4. 对比验证前后的 `%APPDATA%\WinOriel\config.json`，确认 `Pinned`、`Recent` 和所有未知键完全一致；若不一致，立即还原并在交付中说明原因。
+5. 用 `git diff` / `git status` 复核只修改了目标文件，没有无关改动。
+
+### 5. 禁止事项
+
+- 禁止只凭单元测试或只截状态胶囊就宣称完成。
+- 禁止在验证过程中改变应用列表胶囊的图标、顺序或配置。
+- 禁止不备份、不核对、不恢复真实用户配置。
+- 禁止用“重启/强杀再试”代替定位根因。
+- 一旦发现误改了非目标区域或用户配置：立即停止后续改动，先恢复现场，再在最终回复中明确写出事故、影响范围和恢复结果。
+
 ## Build and run from WSL
 
 Linux host toolchain, Windows target. Do not `rustup default stable-x86_64-pc-windows-gnu` inside Ubuntu.

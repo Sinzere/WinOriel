@@ -120,6 +120,8 @@ pub enum Act {
     OpenLaunchpad,
     /// the Windows 11 Start button was clicked: ask Windows to open the Start panel
     OpenStart,
+    /// the capsule IME mode button was clicked: toggle Chinese/English mode
+    ToggleImeMode,
     /// open a status flyout from the capsule taskbar (kind, anchor right edge and top in screen px)
     Flyout(BarExtra, i32, i32),
 }
@@ -403,6 +405,130 @@ impl Item {
 
 }
 
+const APP_CAPSULE_PLATES: usize = 3; // start, pinned, recent
+
+#[derive(Clone, Debug, PartialEq)]
+struct AppCapsuleLayout {
+    total_w: f64,
+    plates: [(f64, f64); APP_CAPSULE_PLATES], // (left, width) relative to the cluster's left edge
+    item_x: Vec<f64>,                        // item left edge relative to the cluster's left edge
+}
+
+/// Lay out the capsule app cluster as three pills: a circular Start pill, the pinned pill and the recent/running
+/// pill. Items stay in their groups; hidden groups collapse and the gaps only sit between visible pills.
+fn app_capsule_layout(
+    items: &[Item],
+    b: f64,
+    gap: f64,
+    pad: f64,
+    plate_h: f64,
+    sub_gap: f64,
+    scale: impl Fn(&Item) -> f64,
+) -> AppCapsuleLayout {
+    let mut groups: [Vec<usize>; APP_CAPSULE_PLATES] = Default::default();
+    for (i, it) in items.iter().enumerate() {
+        let g = if it.start {
+            0
+        } else if it.pinned() {
+            1
+        } else {
+            2
+        };
+        groups[g].push(i);
+    }
+    let content = |group: &[usize]| -> f64 {
+        if group.is_empty() {
+            return 0.0;
+        }
+        let total: f64 = group
+            .iter()
+            .map(|&i| {
+                let it = &items[i];
+                (b * scale(it) * it.wide + gap) * it.presence
+            })
+            .sum();
+        (total - gap).max(0.0)
+    };
+    let mut widths = [0.0; APP_CAPSULE_PLATES];
+    if !groups[0].is_empty() {
+        widths[0] = plate_h;
+    }
+    for g in 1..APP_CAPSULE_PLATES {
+        if groups[g].is_empty() {
+            continue;
+        }
+        let c = content(&groups[g]);
+        if c > 0.0 {
+            widths[g] = c + pad * 2.0;
+        }
+    }
+    let mut plates = [(0.0, 0.0); APP_CAPSULE_PLATES];
+    let mut cursor = 0.0;
+    let mut any = false;
+    for g in 0..APP_CAPSULE_PLATES {
+        if widths[g] <= 0.0 {
+            continue;
+        }
+        if any {
+            cursor += sub_gap;
+        }
+        any = true;
+        plates[g] = (cursor, widths[g]);
+        cursor += widths[g];
+    }
+    let mut item_x = vec![0.0; items.len()];
+    if widths[0] > 0.0 {
+        let (left, w) = plates[0];
+        for &i in &groups[0] {
+            let it = &items[i];
+            let size = b * scale(it) * it.presence;
+            item_x[i] = left + ((w - size * it.wide) / 2.0).max(0.0);
+        }
+    }
+    for g in 1..APP_CAPSULE_PLATES {
+        if widths[g] <= 0.0 {
+            continue;
+        }
+        let mut x = plates[g].0 + pad;
+        for &i in &groups[g] {
+            let it = &items[i];
+            item_x[i] = x;
+            x += (b * scale(it) * it.wide + gap) * it.presence;
+        }
+    }
+    AppCapsuleLayout { total_w: cursor, plates, item_x }
+}
+
+/// Whether a pinned entry resolved to something the app capsule can draw. Preset pins for apps that are not
+/// installed (for example VS Code or Discord) otherwise leave blank slots and raw `shell:AppsFolder\...` tooltips.
+fn pinned_capsule_visible(spec: &str, name: &str, has_icon: bool) -> bool {
+    let n = name.trim();
+    let raw = n.eq_ignore_ascii_case(spec) || n.to_ascii_lowercase().starts_with("shell:appsfolder\\");
+    has_icon && !n.is_empty() && !raw
+}
+
+/// Write the reordered visible pins back into `Pinned`, keeping hidden entries (`winoriel:apps`, presets for
+/// uninstalled apps) in their original slots instead of erasing them from the user's config on a drag.
+fn merged_pinned_order(pinned: &[String], visible_order: &[String]) -> Vec<String> {
+    let visible_keys: Vec<String> = visible_order.iter().map(|s| s.to_lowercase()).collect();
+    let mut next = 0;
+    let mut out = Vec::with_capacity(pinned.len().max(visible_order.len()));
+    for spec in pinned {
+        if next < visible_order.len() && visible_keys.iter().any(|k| k.eq_ignore_ascii_case(&spec.to_lowercase())) {
+            out.push(visible_order[next].clone());
+            next += 1;
+        } else {
+            out.push(spec.clone());
+        }
+    }
+    for spec in &visible_order[next..] {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(spec)) {
+            out.push(spec.clone());
+        }
+    }
+    out
+}
+
 /// The Apps icon, drawn: nine coloured squares on a light tile, the way macOS 26 draws it. A full square at
 /// 256 px, which `tile::make` shapes and shadows like every other icon.
 fn apps_icon() -> Option<Pixmap> {
@@ -576,6 +702,7 @@ pub struct Dock {
     hovered: Option<usize>,
     plate_left: f64,
     plate_w: f64,
+    app_plates: [(f64, f64); APP_CAPSULE_PLATES],
     status_left: f64,
     status_w: f64,
     resource_left: f64,
@@ -677,6 +804,7 @@ impl Dock {
             BarExtra::Calendar => capsule::StatusSlot::Calendar,
             BarExtra::Launchpad => capsule::StatusSlot::Apps,
             BarExtra::Spotlight => capsule::StatusSlot::Search,
+            BarExtra::KeyboardLayout => capsule::StatusSlot::KeyboardLayout,
             BarExtra::Settings => return None,
         };
         let dpi = self.dpi;
@@ -870,7 +998,7 @@ impl Dock {
             hwnd, cfg, display, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, plate_base: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
-            plate_w: 0.0, status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
+            plate_w: 0.0, app_plates: [(0.0, 0.0); APP_CAPSULE_PLATES], status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
             fullscreen: false, fs_edge_since: None,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
             hide: 0.0, peek_until: now, last_near: now,
@@ -1533,7 +1661,16 @@ impl Dock {
             next.push(start);
         }
         let start_n = next.len();
-        for spec in self.cfg.pinned.clone() {
+        // Capsule mode mirrors the native Windows taskbar pins in their real order at runtime; it never writes
+        // that order into Config.Pinned. Classic mode keeps using the configured pins unchanged.
+        let pin_specs = if capsule {
+            crate::shell::taskbar_ordered_pin_specs()
+                .map(|shortcuts| crate::config::mirror_taskbar_pins(&self.cfg.pinned, &shortcuts))
+                .unwrap_or_else(|| self.cfg.pinned.clone())
+        } else {
+            self.cfg.pinned.clone()
+        };
+        for spec in pin_specs {
             // Capsule taskbar: the Launchpad/Apps button lives in the status capsule; keep its nine-grid
             // icon out of the app icon capsule.
             if capsule && spec == APPS_ITEM {
@@ -1544,6 +1681,9 @@ impl Dock {
                 continue;
             }
             let mut it = old.remove(&key).unwrap_or_else(|| self.pinned_item(&spec));
+            if capsule && !pinned_capsule_visible(&spec, &it.name, it.icon.is_some()) {
+                continue;
+            }
             it.wins.clear();
             // A leftover duplicate pin (or one that resolves to the same native app identity) would fight the
             // first one in best_pinned_match and leave running windows to appear as a second icon. Drop it.
@@ -1765,7 +1905,8 @@ impl Dock {
     /// The window only needs to cover a fully magnified dock plus room for the label.
     fn fit_window(&mut self) {
         if self.capsule() {
-            let apps = self.width(|_| 1.0) + self.along_pad() * 2.0;
+            let (b, gap, pad, h) = (self.b(), self.gap(), self.along_pad(), self.plate_h());
+            let apps = app_capsule_layout(&self.items, b, gap, pad, h, capsule::CAPSULE_GAP, |_| 1.0).total_w;
             let resource = self.resource_width_now();
             let res_gap = if resource > 1.0 { capsule::CAPSULE_GAP } else { 0.0 };
             let status = self.status_width_now();
@@ -1919,7 +2060,8 @@ impl Dock {
         let (mx, my) = self.cursor();
         if !self.dragging {
             let (dx, dy) = ((mx - self.press_pt.0).abs(), (my - self.press_pt.1).abs());
-            if self.items[from].pinned() && (dx > 8.0 || dy > 8.0) {
+            // Capsule order follows the native Windows taskbar; reordering it here cannot change that order.
+            if !self.capsule() && self.items[from].pinned() && (dx > 8.0 || dy > 8.0) {
                 self.dragging = true;
             } else {
                 return;
@@ -1957,10 +2099,17 @@ impl Dock {
                 if self.capsule() {
                     let (mx, my) = self.cursor();
                     if let Some(slot) = self.status_slot_at_cursor(mx, my) {
-                        let kind = slot.extra();
-                        if let Some((right, top)) = self.status_flyout_anchor(kind) {
-                            self.wake();
-                            return Some(Act::Flyout(kind, right, top));
+                        match slot.action() {
+                            capsule::StatusAction::ToggleImeMode => {
+                                self.wake();
+                                return Some(Act::ToggleImeMode);
+                            }
+                            capsule::StatusAction::Flyout(kind) => {
+                                if let Some((right, top)) = self.status_flyout_anchor(kind) {
+                                    self.wake();
+                                    return Some(Act::Flyout(kind, right, top));
+                                }
+                            }
                         }
                     }
                 }
@@ -1974,7 +2123,8 @@ impl Dock {
             if self.drag_out {
                 self.unpin(idx);
             } else {
-                self.cfg.pinned = self.items.iter().filter(|i| i.pinned() && !i.leaving).filter_map(|i| i.launch.clone()).collect();
+                let visible: Vec<String> = self.items.iter().filter(|i| i.pinned() && !i.leaving).filter_map(|i| i.launch.clone()).collect();
+                self.cfg.pinned = merged_pinned_order(&self.cfg.pinned, &visible);
                 self.persist();
             }
             return None;
@@ -2633,20 +2783,29 @@ impl Dock {
         }
 
         // magnification targets come from the resting layout so they don't feed back on themselves
-        let rest_w = self.width(|_| 1.0) + self.along_pad() * 2.0;
+        let pad = self.along_pad();
+        let rest_layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, capsule::CAPSULE_GAP, |_| 1.0));
+        let rest_w = rest_layout.as_ref().map_or_else(|| self.width(|_| 1.0) + pad * 2.0, |l| l.total_w);
         let group_w = rest_w + if capsule_mode { res_gap + resource_w + capsule::CAPSULE_GAP + status_w } else { 0.0 };
-        let mut x = (span - group_w).max(0.0) / 2.0 + self.along_pad();
+        let rest_left = (span - group_w).max(0.0) / 2.0;
+        let mut x = rest_left + pad;
         let r = b * 2.9;
         let (k, kp) = (self.cfg.ease(dt, 17.0, self.cfg.magnify_speed), self.cfg.ease(dt, 9.0, 1.0));
         let mut settled = !self.dragging && self.pressed.is_none();
         let fg = unsafe { GetForegroundWindow() };
         let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-        for it in &mut self.items {
-            if it.sep_before && !capsule_mode {
-                x += gap + 1.0;
-            }
-            let center = x + b * it.wide * it.presence / 2.0;
-            x += (b * it.wide + gap) * it.presence;
+        for (idx, it) in self.items.iter_mut().enumerate() {
+            let center = if capsule_mode {
+                let lx = rest_layout.as_ref().and_then(|l| l.item_x.get(idx)).copied().unwrap_or(0.0);
+                rest_left + lx + b * it.wide * it.presence / 2.0
+            } else {
+                if it.sep_before {
+                    x += gap + 1.0;
+                }
+                let c = x + b * it.wide * it.presence / 2.0;
+                x += (b * it.wide + gap) * it.presence;
+                c
+            };
             let mut target = 1.0;
             if app_hover && it.wide <= 1.0 {
                 let d = (pointer - center).abs();
@@ -2671,31 +2830,39 @@ impl Dock {
         }
         self.items.retain(|i| !(i.leaving && i.presence < 0.02));
 
-        let content_w = self.width(|i| i.scale);
-        self.plate_w = if capsule_mode && content_w <= 0.0 { 0.0 } else { content_w + self.along_pad() * 2.0 };
+        let layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, capsule::CAPSULE_GAP, |it| it.scale));
         if capsule_mode {
+            let layout = layout.as_ref().unwrap();
+            self.plate_w = layout.total_w;
             let total = self.plate_w + res_gap + resource_w + capsule::CAPSULE_GAP + status_w;
             self.plate_left = ((span - total) / 2.0).max(0.0);
             self.resource_w = resource_w;
             self.resource_left = self.plate_left + self.plate_w + res_gap;
             self.status_w = status_w;
             self.status_left = self.resource_left + resource_w + capsule::CAPSULE_GAP;
+            for g in 0..APP_CAPSULE_PLATES {
+                let (left, width) = layout.plates[g];
+                self.app_plates[g] = (self.plate_left + left, width);
+            }
         } else {
+            let content_w = self.width(|i| i.scale);
+            self.plate_w = if content_w <= 0.0 { 0.0 } else { content_w + pad * 2.0 };
             self.plate_left = (span - self.plate_w) / 2.0;
+            self.app_plates = [(0.0, 0.0); APP_CAPSULE_PLATES];
         }
 
         // place icons left to right
         let dots_on = self.cfg.window_dots;
         self.hovered = None;
         self.seps.clear();
-        let mut x = self.plate_left + self.along_pad();
+        let mut x = self.plate_left + pad;
         for (idx, it) in self.items.iter_mut().enumerate() {
             if it.sep_before && !capsule_mode {
                 self.seps.push(x + gap * 0.5);
                 x += gap + 1.0;
             }
             let size = b * it.scale * it.presence;
-            it.x = x;
+            it.x = if capsule_mode { self.plate_left + layout.as_ref().unwrap().item_x[idx] } else { x };
             it.size = size;
             if it.attention || it.attention_bounce {
                 let prev = it.bounce_t % ATTENTION_CYCLE;
@@ -2724,10 +2891,12 @@ impl Dock {
             if it.dots != dots {
                 settled = false;
             }
-            if hovering && !self.dragging && pointer >= x - gap / 2.0 && pointer < x + size * it.wide + gap / 2.0 {
+            if hovering && !self.dragging && pointer >= it.x - gap / 2.0 && pointer < it.x + size * it.wide + gap / 2.0 {
                 self.hovered = Some(idx);
             }
-            x += (b * it.scale * it.wide + gap) * it.presence;
+            if !capsule_mode {
+                x += (b * it.scale * it.wide + gap) * it.presence;
+            }
         }
 
         if self.drag_files {
@@ -2935,6 +3104,10 @@ impl Dock {
             self.frost.as_ref().map_or(0, |p| p.data().as_ptr() as u64),
             self.dragging as u64 | (self.drag_out as u64) << 1, f(self.drag_x),
         ];
+        for &(left, width) in &self.app_plates {
+            k.push(f(left));
+            k.push(f(width));
+        }
         for it in &self.items {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
@@ -2968,9 +3141,16 @@ impl Dock {
             Some(capsule::StatusSlot::Search) => 6,
             Some(capsule::StatusSlot::ControlCenter) => 7,
             Some(capsule::StatusSlot::Calendar) => 8,
+            Some(capsule::StatusSlot::ImeMode) => 9,
+            Some(capsule::StatusSlot::KeyboardLayout) => 10,
         };
         k.push(self.last_app.0 as usize as u64);
         k.push(net_code | (hover_code << 4) | ((self.ai_gen & 0xFFFF_FFFF) << 8));
+        let ime = &st.input_method;
+        let hash = |s: Option<&str>| s.unwrap_or("").as_bytes().iter().fold(1469598103934665603u64, |h, b| (h ^ *b as u64).wrapping_mul(1099511628211));
+        k.push(ime.lang as u64 | ((ime.conversion.unwrap_or(u32::MAX) as u64) << 16));
+        k.push(hash(ime.mode.as_deref()));
+        k.push(hash(Some(ime.layout.as_str())));
         k.push(self.backdrop_gen); // last: a frame differing only here redraws just the glass
         k
     }
@@ -3072,7 +3252,8 @@ impl Dock {
             return;
         }
         self.drawn = key;
-        let (plx, ply, plw, plh) = self.plate_box();
+        let (_, ply, _, plh) = self.plate_box();
+        let app_plates = self.app_plates;
         let (status_left, status_w) = (self.status_left, self.status_w);
         let (resource_left, resource_w) = (self.resource_left, self.resource_w);
         let stats = self.stats.clone();
@@ -3085,9 +3266,11 @@ impl Dock {
         let mut pm = surface.pixmap();
         pm.fill(Color::TRANSPARENT);
         let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(sox as f32, soy as f32);
-        let (pl, pt, pwid, phgt) = (plx as f32, ply as f32, plw as f32, plh as f32);
-        if plw > 1.0 {
-            capsule::draw_capsule(&mut pm, base, pl, pt, pwid, phgt);
+        let (pt, phgt) = (ply as f32, plh as f32);
+        for &(left, width) in &app_plates {
+            if width > 1.0 {
+                capsule::draw_capsule(&mut pm, base, left as f32, pt, width as f32, phgt);
+            }
         }
         if resource_w > 1.0 {
             capsule::draw_resource_capsule(&mut pm, base, resource_left as f32, pt, phgt, &stats, dpi);
@@ -4143,6 +4326,83 @@ fn tell_wallpaper_changed(me: HWND) {
     }
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(me.0 as isize));
+    }
+}
+
+#[cfg(test)]
+mod app_capsule_layout_tests {
+    use super::*;
+
+    fn item(key: &str, start: bool) -> Item {
+        let mut it = Item::new(key.into(), String::new(), None, 1.0);
+        it.start = start;
+        it
+    }
+
+    fn layout(items: &[Item]) -> AppCapsuleLayout {
+        app_capsule_layout(items, 30.0, 9.0, 14.0, 48.0, 12.0, |_| 1.0)
+    }
+
+    #[test]
+    fn start_pinned_and_recent_are_three_pills_with_collapsed_empty_groups() {
+        let items = vec![
+            item("winoriel:start", true),
+            item("pin:a", false),
+            item("pin:b", false),
+            item("run:app", false),
+        ];
+        let l = layout(&items);
+        assert_eq!(l.plates[0], (0.0, 48.0));
+        assert_eq!(l.plates[1], (60.0, 97.0));
+        assert_eq!(l.plates[2], (169.0, 58.0));
+        assert_eq!(l.total_w, 227.0);
+        assert_eq!(l.item_x, vec![9.0, 74.0, 113.0, 183.0]);
+
+        let no_pins = vec![item("winoriel:start", true), item("run:app", false)];
+        let l = layout(&no_pins);
+        assert_eq!(l.plates[0], (0.0, 48.0));
+        assert_eq!(l.plates[1], (0.0, 0.0));
+        assert_eq!(l.plates[2], (60.0, 58.0));
+        assert_eq!(l.total_w, 118.0);
+        assert_eq!(l.item_x, vec![9.0, 74.0]);
+
+        let no_recent = vec![item("winoriel:start", true), item("pin:a", false)];
+        let l = layout(&no_recent);
+        assert_eq!(l.plates[0], (0.0, 48.0));
+        assert_eq!(l.plates[1], (60.0, 58.0));
+        assert_eq!(l.plates[2], (0.0, 0.0));
+        assert_eq!(l.total_w, 118.0);
+    }
+}
+
+#[cfg(test)]
+mod pinned_capsule_tests {
+    use super::{merged_pinned_order, pinned_capsule_visible};
+
+    #[test]
+    fn unresolved_pins_are_hidden_from_the_capsule() {
+        let vscode = r"shell:AppsFolder\Microsoft.VisualStudioCode";
+        let discord = r"shell:AppsFolder\com.squirrel.Discord.Discord";
+        assert!(!pinned_capsule_visible(vscode, vscode, false));
+        assert!(!pinned_capsule_visible(discord, discord, true));
+        assert!(!pinned_capsule_visible(r"C:\Tools\missing.lnk", "missing", false));
+        assert!(!pinned_capsule_visible(r"C:\Tools\app.lnk", " ", true));
+        assert!(!pinned_capsule_visible(r"C:\Tools\app.lnk", "App", false));
+        assert!(pinned_capsule_visible(r"shell:AppsFolder\Chrome", "Google Chrome", true));
+        assert!(pinned_capsule_visible(r"C:\Pins\Obsidian.lnk", "Obsidian", true));
+    }
+
+    #[test]
+    fn dragging_visible_pins_keeps_hidden_pinned_entries() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pinned = s(&["winoriel:apps", "shell:AppsFolder\\A", "shell:AppsFolder\\Missing", "shell:AppsFolder\\B"]);
+        let visible = s(&["shell:AppsFolder\\B", "shell:AppsFolder\\A"]);
+        assert_eq!(
+            merged_pinned_order(&pinned, &visible),
+            s(&["winoriel:apps", "shell:AppsFolder\\B", "shell:AppsFolder\\Missing", "shell:AppsFolder\\A"])
+        );
+        assert_eq!(merged_pinned_order(&visible, &visible), visible);
+        assert_eq!(merged_pinned_order(&s(&["shell:AppsFolder\\A"]), &s(&["shell:AppsFolder\\B", "shell:AppsFolder\\A"])), s(&["shell:AppsFolder\\B", "shell:AppsFolder\\A"]));
     }
 }
 

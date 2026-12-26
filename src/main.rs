@@ -23,6 +23,7 @@ mod fly_ai;
 mod fly_battery;
 mod fly_cal;
 mod fly_cc;
+mod fly_layout;
 mod fly_settings;
 mod fly_tray;
 mod launchpad;
@@ -197,6 +198,11 @@ impl App {
             Act::OpenSettings => self.open_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
             Act::OpenStart => winkey::open_start(),
+            Act::ToggleImeMode => {
+                if system_stats::toggle_ime_mode() {
+                    push(Ev::Dock(source, dock::DockEv::Refresh));
+                }
+            }
             Act::Flyout(kind, right_px, top_px) => self.toggle_flyout_at(kind, right_px, Some((right_px, top_px))),
             Act::Fullscreen => self.update_fullscreen(),
             Act::Minimize { fg, wins } => {
@@ -298,6 +304,7 @@ impl App {
             menubar::Extra::Settings => return self.open_settings(),
             menubar::Extra::Launchpad => self.all_apps(),
             menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion)),
+            menubar::Extra::KeyboardLayout => Box::new(fly_layout::KeyboardLayoutFly::new()),
         };
         if let Some(b) = self.bar.as_mut() {
             b.set_open_extra(Some(kind));
@@ -510,9 +517,6 @@ impl App {
                     _ => {}
                 }
             }
-        }
-        if old.dock_style != self.dock.cfg.dock_style && self.dock.cfg.dock_style == "capsule" {
-            self.dock.update_config(|c| { let _ = c.sync_windows_taskbar_pins(); });
         }
         self.dock.settings_changed(&old, done);
         if old.dock_style != self.dock.cfg.dock_style || old.menu_bar != self.dock.cfg.menu_bar {
@@ -931,7 +935,7 @@ fn main() {
         return;
     }
     menubar::heal_login();
-    let mut cfg = Config::load();
+    let cfg = Config::load();
     i18n::set(&cfg.language);
     gfx::set_interface_font(&cfg.interface_font);
     if low_integrity() {
@@ -952,9 +956,6 @@ Copy winoriel.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\WinO
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
-    }
-    if cfg.dock_style == "capsule" && cfg.sync_windows_taskbar_pins() {
-        cfg.save();
     }
     if cfg.hide_taskbar {
         taskbar::hide();

@@ -52,6 +52,8 @@ pub struct StatusOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusSlot {
     Tray,
+    ImeMode,
+    KeyboardLayout,
     Ai,
     Battery,
     Wifi,
@@ -61,9 +63,17 @@ pub enum StatusSlot {
     Calendar,
 }
 
+/// What a status capsule click asks the app to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAction {
+    Flyout(crate::menubar::Extra),
+    ToggleImeMode,
+}
+
 impl StatusSlot {
-    pub fn extra(self) -> crate::menubar::Extra {
-        match self {
+    pub fn extra(self) -> Option<crate::menubar::Extra> {
+        Some(match self {
+            StatusSlot::ImeMode | StatusSlot::KeyboardLayout => return None,
             StatusSlot::Tray => crate::menubar::Extra::Tray,
             StatusSlot::Ai => crate::menubar::Extra::Ai,
             StatusSlot::Battery => crate::menubar::Extra::Battery,
@@ -72,6 +82,14 @@ impl StatusSlot {
             StatusSlot::Search => crate::menubar::Extra::Spotlight,
             StatusSlot::ControlCenter => crate::menubar::Extra::ControlCenter,
             StatusSlot::Calendar => crate::menubar::Extra::Calendar,
+        })
+    }
+
+    pub fn action(self) -> StatusAction {
+        match self {
+            StatusSlot::ImeMode => StatusAction::ToggleImeMode,
+            StatusSlot::KeyboardLayout => StatusAction::Flyout(crate::menubar::Extra::KeyboardLayout),
+            _ => StatusAction::Flyout(self.extra().unwrap()),
         }
     }
 }
@@ -82,6 +100,7 @@ enum IconKind {
     Memory,
     Battery,
     Tray,
+    Ime,
     Ai,
     Wifi,
     Apps,
@@ -152,6 +171,22 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
     if opts.tray {
         out.push(Item { icon: IconKind::Tray, slot: Some(StatusSlot::Tray), texts: vec!["\u{E70E}".into()], battery: None, ai: None });
     }
+    if let Some(mode) = &stats.input_method.mode {
+        out.push(Item {
+            icon: IconKind::Ime,
+            slot: Some(StatusSlot::ImeMode),
+            texts: vec![mode.clone()],
+            battery: None,
+            ai: None,
+        });
+    }
+    out.push(Item {
+        icon: IconKind::Ime,
+        slot: Some(StatusSlot::KeyboardLayout),
+        texts: vec![stats.input_method.layout.clone()],
+        battery: None,
+        ai: None,
+    });
     if opts.ai {
         if let Some((label, pct, live)) = ai_badge() {
             out.push(Item { icon: IconKind::Ai, slot: Some(StatusSlot::Ai), texts: vec![label], battery: None, ai: Some((pct, live)) });
@@ -194,6 +229,10 @@ fn item_width(item: &Item, dpi: f64) -> f64 {
         }
         IconKind::Tray => {
             let f = glyph_font(11.0, dpi);
+            item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
+        }
+        IconKind::Ime => {
+            let f = font(TEXT_SIZE, 500, dpi);
             item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
         }
         IconKind::Apps | IconKind::Search => {
@@ -388,7 +427,7 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
         }
         IconKind::Wifi => draw_net(pm, tf, left, cy, net),
         IconKind::Cc => draw_cc(pm, tf, left, cy),
-        IconKind::Tray | IconKind::Apps | IconKind::Search => {}
+        IconKind::Tray | IconKind::Ime | IconKind::Apps | IconKind::Search => {}
     }
 }
 
@@ -621,6 +660,11 @@ pub fn draw_status_capsule(
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
             }
+            IconKind::Ime => {
+                let f = font(TEXT_SIZE, 500, dpi);
+                let text = item.texts.first().map(String::as_str).unwrap_or("");
+                draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+            }
             IconKind::Ai => {
                 draw_icon(pm, origin, x_dip, cy, item, nets);
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
@@ -650,6 +694,7 @@ mod tests {
             mem_total_gb: None,
             battery: None,
             clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
+            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1) },
         }
     }
 
@@ -716,7 +761,7 @@ mod tests {
         s.mem_percent = Some(40.0);
         let list = items(&s, &default_opts(), Net::Off);
         let kinds: Vec<_> = list.iter().map(|it| it.icon).collect();
-        assert_eq!(kinds, vec![IconKind::Wifi, IconKind::Apps, IconKind::Search, IconKind::Cc, IconKind::Clock]);
+        assert_eq!(kinds, vec![IconKind::Ime, IconKind::Ime, IconKind::Wifi, IconKind::Apps, IconKind::Search, IconKind::Cc, IconKind::Clock]);
         assert!(!list.iter().any(|it| it.icon == IconKind::Battery));
         let res = resource_items(&s);
         let rk: Vec<_> = res.iter().map(|it| it.icon).collect();
@@ -731,12 +776,53 @@ mod tests {
         let slots = status_slots(&s, &opts, Net::Off, 1.0);
         let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
         assert_eq!(kinds, vec![
-            StatusSlot::Tray, StatusSlot::Battery, StatusSlot::Wifi, StatusSlot::Apps,
+            StatusSlot::Tray, StatusSlot::ImeMode, StatusSlot::KeyboardLayout, StatusSlot::Battery, StatusSlot::Wifi, StatusSlot::Apps,
             StatusSlot::Search, StatusSlot::ControlCenter, StatusSlot::Calendar,
         ]);
         for (_, x, w) in &slots {
             assert!(*x >= 0.0 && *x + *w <= status_width(&s, &opts, Net::Off, 1.0) + 0.01);
         }
+    }
+
+    #[test]
+    fn input_method_buttons_toggle_mode_and_switch_layout() {
+        let s = clock_stats();
+        let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
+        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let pos = |slot| slots.iter().find(|(k, _, _)| *k == slot).map(|(_, x, w)| (*x, *w)).unwrap();
+        let tray = pos(StatusSlot::Tray);
+        let mode = pos(StatusSlot::ImeMode);
+        let layout = pos(StatusSlot::KeyboardLayout);
+        assert!(mode.0 >= tray.0 + tray.1, "mode toggle must be right of the tray button");
+        assert!(layout.0 >= mode.0 + mode.1, "layout button must be right of the mode toggle");
+        let hit_mode = status_slot_at(&s, &opts, Net::Off, 1.0, mode.0 + mode.1 / 2.0);
+        let hit_layout = status_slot_at(&s, &opts, Net::Off, 1.0, layout.0 + layout.1 / 2.0);
+        assert_eq!(hit_mode, Some(StatusSlot::ImeMode));
+        assert_eq!(hit_mode.unwrap().action(), StatusAction::ToggleImeMode);
+        assert_eq!(hit_layout, Some(StatusSlot::KeyboardLayout));
+        assert_eq!(hit_layout.unwrap().action(), StatusAction::Flyout(crate::menubar::Extra::KeyboardLayout));
+        assert_eq!(StatusSlot::Tray.action(), StatusAction::Flyout(crate::menubar::Extra::Tray));
+    }
+
+    #[test]
+    fn english_layout_hides_mode_button_but_keeps_layout_button() {
+        let mut s = clock_stats();
+        s.input_method = crate::system_stats::input_method_from(0x0409, None);
+        let slots = status_slots(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(kinds.first(), Some(&StatusSlot::Tray));
+        assert!(!kinds.contains(&StatusSlot::ImeMode));
+        assert!(kinds.contains(&StatusSlot::KeyboardLayout));
+    }
+
+    #[test]
+    fn input_method_text_changes_slot_width() {
+        let mut s = clock_stats();
+        s.input_method.layout = "ENG".into();
+        let wide = status_width(&s, &default_opts(), Net::Off, 1.0);
+        s.input_method.layout = "拼".into();
+        let narrow = status_width(&s, &default_opts(), Net::Off, 1.0);
+        assert!(wide > narrow);
     }
 
     #[test]
@@ -760,6 +846,7 @@ mod tests {
             mem_total_gb: Some(31.8),
             battery: Some(BatteryStatus { percent: 84, plugged_in: false, charging: false }),
             clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
+            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1) },
         };
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
         let rw = resource_width(&s, dpi);
