@@ -2,8 +2,7 @@
 
 **A macOS-style dock, capsule taskbar and menu bar for Windows 11.**
 
-> **Source / 来源：** WinOriel originates from and is a modification of [MacDock](https://github.com/GodrezJr2/MacDock), originally created by [Jayson Christopher Lim (@GodrezJr2)](https://github.com/GodrezJr2).  
-> WinOriel 项目源自 [MacDock](https://github.com/GodrezJr2/MacDock)，是在 MacDock 的基础上修改而来的版本。
+> **Source:** WinOriel originates from and is a modification of [MacDock](https://github.com/GodrezJr2/MacDock), originally created by [Jayson Christopher Lim (@GodrezJr2)](https://github.com/GodrezJr2).
 
 WinOriel is built in Rust on plain Win32. It replaces the Windows taskbar while it runs and restores it when you quit. No Windhawk, no Explorer patching, no runtime to install.
 
