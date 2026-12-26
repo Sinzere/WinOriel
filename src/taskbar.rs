@@ -2,15 +2,14 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
-    ShowWindow, ShowWindowAsync, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, ShowWindowAsync,
+    SW_HIDE, SW_SHOW,
 };
 
 const ABS_AUTOHIDE: isize = 1;
@@ -22,12 +21,7 @@ thread_local! {
     static WATCH: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
 }
 
-/// Shared across threads: the native-shell UIA worker shows the hidden taskbar off-screen from its own
-/// thread, while on_show and keep_hidden run on the UI thread. A thread-local flag there let the hook
-/// hide the taskbar in the middle of a UIA call.
 static TEMP_SHOW: AtomicBool = AtomicBool::new(false);
-/// One off-screen UIA session at a time; moving Shell_TrayWnd from two threads would race.
-static UIA_GUARD: Mutex<()> = Mutex::new(());
 
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
@@ -165,59 +159,6 @@ pub fn hide() {
     }
     HIDDEN.set(true);
     watch(main);
-}
-
-/// Temporarily make Explorer's taskbar available to UI Automation without showing it on screen. Windows 11
-/// exposes the native tray overflow and input indicator only while the taskbar window is visible, so when
-/// WinOriel hides the taskbar we move it off-screen for the callback and restore it immediately after.
-pub fn with_taskbar_for_uia<R>(f: impl FnOnce(HWND) -> R) -> Option<R> {
-    let _guard = UIA_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    struct Restore {
-        bar: HWND,
-        rect: windows::Win32::Foundation::RECT,
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = ShowWindow(self.bar, SW_HIDE);
-                let _ = SetWindowPos(
-                    self.bar,
-                    HWND::default(),
-                    self.rect.left,
-                    self.rect.top,
-                    self.rect.right - self.rect.left,
-                    self.rect.bottom - self.rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-            TEMP_SHOW.store(false, Ordering::SeqCst);
-        }
-    }
-    let (bar, _) = explorer_taskbar()?;
-    unsafe {
-        if IsWindowVisible(bar).as_bool() {
-            return Some(f(bar));
-        }
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if GetWindowRect(bar, &mut rect).is_err() {
-            return None;
-        }
-        TEMP_SHOW.store(true, Ordering::SeqCst);
-        let restore = Restore { bar, rect };
-        let _ = SetWindowPos(
-            bar,
-            HWND::default(),
-            -6000,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-        let out = f(bar);
-        drop(restore);
-        Some(out)
-    }
 }
 
 /// Explorer re-shows the taskbar after restarts or display changes.

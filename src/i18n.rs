@@ -361,6 +361,16 @@ fn id(s: &str) -> Option<&'static str> {
         "days until Christmas" => "hari lagi menuju Natal",
         "1 day until Christmas" => "Besok Natal",
         "Merry Christmas!" => "Selamat Natal!",
+        "Bluetooth" => "Bluetooth",
+        "Not connected" => "Tidak terhubung",
+        "Dark mode" => "Mode gelap",
+        "Power mode" => "Mode daya",
+        "Display settings" => "Pengaturan tampilan",
+        "No new notifications" => "Tidak ada notifikasi baru",
+        "Language settings" => "Pengaturan bahasa",
+        "Date & time settings" => "Pengaturan tanggal & waktu",
+        "Su" => "Mg", "Mo" => "Sn", "Tu" => "Sl", "We" => "Rb", "Th" => "Km", "Fr" => "Jm", "Sa" => "Sb",
+        "Sunday" => "Minggu", "Monday" => "Senin", "Tuesday" => "Selasa", "Wednesday" => "Rabu", "Thursday" => "Kamis", "Friday" => "Jumat", "Saturday" => "Sabtu",
         _ => return None,
     })
 }
@@ -858,6 +868,14 @@ fn zh(s: &str) -> Option<&'static str> {
         "September" => "9月",
         "October" => "10月",
         "November" => "11月",
+        "Dark mode" => "深色模式",
+        "Power mode" => "电源模式",
+        "Display settings" => "显示设置",
+        "No new notifications" => "没有新通知",
+        "Language settings" => "语言设置",
+        "Date & time settings" => "日期和时间设置",
+        "Su" => "日", "Mo" => "一", "Tu" => "二", "We" => "三", "Th" => "四", "Fr" => "五", "Sa" => "六",
+        "Sunday" => "星期日", "Monday" => "星期一", "Tuesday" => "星期二", "Wednesday" => "星期三", "Thursday" => "星期四", "Friday" => "星期五", "Saturday" => "星期六",
         _ => return None,
     })
 }

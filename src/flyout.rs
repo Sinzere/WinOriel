@@ -514,6 +514,14 @@ pub trait Content {
     fn padding(&self) -> (f32, f32) {
         (14.0, 14.0)
     }
+    /// Outer corner radius of the panel background in DIPs (Windows 11 panels use 8; classic panels 16).
+    fn panel_radius(&self) -> f32 {
+        16.0
+    }
+    /// Panel background fill (RGBA).
+    fn panel_fill(&self) -> (u8, u8, u8, u8) {
+        PANEL_FILL
+    }
     /// Paint everything; return the content height.
     fn draw(&mut self, ui: &mut Ui) -> f32;
     /// Screen coordinates of the lower-left corner of the clicked control, for anchored menus.
@@ -1143,7 +1151,8 @@ impl Flyout {
         let total_h = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
         let Some(mut pm) = Pixmap::new(pw, total_h) else { return };
         // shadow + panel
-        if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
+        let pr = self.content.panel_radius();
+        if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, pr * s) {
             if let Some((sh, sx, sy)) = gfx::shadow(&path, 13.0 * s, (0, 0, 0, 0x80)) {
                 pm.draw_pixmap(sx.round() as i32, (sy + 6.0 * s).round() as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             }
@@ -1152,11 +1161,11 @@ impl Flyout {
             clear.blend_mode = tiny_skia::BlendMode::Clear;
             pm.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
             let mut paint = Paint::default();
-            paint.set_color(rgba(PANEL_FILL));
+            paint.set_color(rgba(self.content.panel_fill()));
             paint.anti_alias = true;
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
-        if let Some(p) = gfx::rrect(MARGIN * s + 0.5 * s, MARGIN * s + 0.5 * s, w * s - s, panel_h * s - s, 15.5 * s) {
+        if let Some(p) = gfx::rrect(MARGIN * s + 0.5 * s, MARGIN * s + 0.5 * s, w * s - s, panel_h * s - s, (pr - 0.5).max(0.0) * s) {
             let mut paint = Paint::default();
             paint.set_color(rgba(white(0x2A)));
             paint.anti_alias = true;
@@ -1310,9 +1319,9 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let ph = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
     let mut pm = Pixmap::new(pw, ph).unwrap();
     pm.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
-    if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
+    if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, content.panel_radius() * s) {
         let mut paint = Paint::default();
-        paint.set_color(rgba(PANEL_FILL));
+        paint.set_color(rgba(content.panel_fill()));
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }

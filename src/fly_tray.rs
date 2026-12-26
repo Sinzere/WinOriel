@@ -25,11 +25,51 @@ pub struct TrayFly {
     /// (hwnd, uid) per drawn cell, so a click finds its icon even if the list changed since
     shown: Vec<(u32, u32)>,
     hot: Option<u32>,
+    win_style: bool,
 }
 
 impl TrayFly {
     pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None }
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, win_style: false }
+    }
+
+    /// Windows 11 tray overflow look for the capsule taskbar: tight card of icons without a title header.
+    pub fn new_win() -> TrayFly {
+        TrayFly { win_style: true, ..Self::new() }
+    }
+
+    fn draw_win(&mut self, ui: &mut Ui) -> f32 {
+        let mut shown = Vec::new();
+        const WCELL: f32 = 38.0;
+        let h = tray::with_icons(|icons| {
+            let now = Instant::now();
+            let visible: Vec<&tray::Icon> = icons.map(|v| v.iter().filter(|i| i.visible(now)).collect()).unwrap_or_default();
+            if visible.is_empty() {
+                let msg = if !self.hosted {
+                    crate::i18n::t("The notification area could not be hosted.")
+                } else if self.opened.elapsed().as_secs_f32() < 1.4 {
+                    crate::i18n::t("Loading…")
+                } else {
+                    crate::i18n::t("Nothing running in the background.")
+                };
+                ui.text_wrap(4.0, 6.0, msg, 12.0, 400, white(0x90), ui.w - 8.0)
+            } else {
+                for (i, ic) in visible.iter().enumerate() {
+                    let (cx, cy) = ((i % 5) as f32 * WCELL, (i / 5) as f32 * WCELL);
+                    let id = ID_ICON + i as u32;
+                    if ui.hit(id, cx, cy, WCELL, WCELL) {
+                        ui.fill(cx, cy, WCELL, WCELL, 5.0, white(0x18));
+                    }
+                    if let Some(img) = &ic.image {
+                        ui.image(img, cx + (WCELL - 20.0) / 2.0, cy + (WCELL - 20.0) / 2.0, 20.0, 20.0);
+                    }
+                    shown.push((ic.hwnd, ic.uid));
+                }
+                visible.len().div_ceil(5) as f32 * WCELL
+            }
+        });
+        self.shown = shown;
+        h
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
@@ -44,7 +84,19 @@ impl TrayFly {
 
 impl Content for TrayFly {
     fn width(&self) -> f32 {
-        5.0 * CELL + 2.0 * 14.0 + 2.0 * 13.0 + 4.0
+        if self.win_style { 5.0 * 38.0 + 2.0 * 8.0 + 2.0 * crate::flyout::MARGIN } else { 5.0 * CELL + 2.0 * 14.0 + 2.0 * 13.0 + 4.0 }
+    }
+
+    fn padding(&self) -> (f32, f32) {
+        if self.win_style { (8.0, 8.0) } else { (14.0, 14.0) }
+    }
+
+    fn panel_radius(&self) -> f32 {
+        if self.win_style { 8.0 } else { 16.0 }
+    }
+
+    fn panel_fill(&self) -> (u8, u8, u8, u8) {
+        if self.win_style { (0x24, 0x24, 0x28, 0xF6) } else { (0x1C, 0x1C, 0x1F, 0xF2) }
     }
 
     fn opened(&mut self, hwnd: isize) {
@@ -64,6 +116,9 @@ impl Content for TrayFly {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
+        if self.win_style {
+            return self.draw_win(ui);
+        }
         let w = ui.w;
         let mut shown = Vec::new();
         let h = tray::with_icons(|icons| {

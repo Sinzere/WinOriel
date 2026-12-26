@@ -158,16 +158,91 @@ fn activate_profile(p: &LayoutProfile) -> bool {
 
 pub struct KeyboardLayoutFly {
     profiles: Vec<LayoutProfile>,
+    /// Windows 11 input-switcher look for the capsule taskbar; classic mode keeps the original layout.
+    win_style: bool,
+    cur_idx: Option<usize>,
+}
+
+/// Match the exact active profile: TSF IMEs (hkl == 0) share langid 0x0804 so match on profile description;
+/// plain keyboard layouts match on HKL, falling back to language only when no exact profile is known.
+fn match_active_index(profiles: &[LayoutProfile], sig: Option<(usize, String)>, langid: u16) -> Option<usize> {
+    if let Some((hkl, desc)) = &sig {
+        if *hkl == 0 && !desc.is_empty() {
+            if let Some(i) = profiles.iter().position(|p| p.profile_type == TF_PROFILETYPE_INPUTPROCESSOR && p.detail == *desc && p.langid == langid) {
+                return Some(i);
+            }
+            if let Some(i) = profiles.iter().position(|p| p.profile_type == TF_PROFILETYPE_INPUTPROCESSOR && p.detail == *desc) {
+                return Some(i);
+            }
+        } else if *hkl != 0 {
+            if let Some(i) = profiles.iter().position(|p| p.profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT && p.hkl == *hkl as isize) {
+                return Some(i);
+            }
+        }
+    }
+    profiles.iter().position(|p| p.langid == langid)
 }
 
 impl KeyboardLayoutFly {
     pub fn new() -> KeyboardLayoutFly {
-        KeyboardLayoutFly { profiles: enumerate_profiles() }
+        Self::with_style(false)
+    }
+
+    pub fn new_win() -> KeyboardLayoutFly {
+        Self::with_style(true)
+    }
+
+    fn with_style(win_style: bool) -> KeyboardLayoutFly {
+        let profiles = enumerate_profiles();
+        let langid = crate::system_stats::current_input_method().lang as u16;
+        let cur_idx = match_active_index(&profiles, crate::system_stats::active_profile_signature(), langid);
+        KeyboardLayoutFly { profiles, win_style, cur_idx }
     }
 
     #[cfg(test)]
     fn with_profiles(profiles: Vec<LayoutProfile>) -> KeyboardLayoutFly {
-        KeyboardLayoutFly { profiles }
+        KeyboardLayoutFly { profiles, win_style: false, cur_idx: None }
+    }
+
+    fn draw_win(&mut self, ui: &mut Ui) -> f32 {
+        let w = ui.w;
+        let cur_idx = self.cur_idx;
+        const ROW_H: f32 = 44.0;
+        let mut y = 0.0;
+        for (i, p) in self.profiles.iter().enumerate() {
+            let id = ID_PROFILE + i as u32;
+            let hov = ui.hit(id, 0.0, y, w, ROW_H);
+            let is_cur = cur_idx == Some(i);
+            if is_cur {
+                ui.fill(0.0, y, w, ROW_H, 4.0, white(0x24));
+            } else if hov {
+                ui.fill(0.0, y, w, ROW_H, 4.0, white(0x12));
+            }
+            ui.fill(10.0, y + 10.0, 24.0, 24.0, 4.0, white(0x14));
+            let bsize = if p.badge.chars().count() > 2 { 9.0 } else { 12.0 };
+            let bw = ui.text_w(&p.badge, bsize, 600);
+            ui.text_mid(22.0 - bw / 2.0, y + 22.0, &p.badge, bsize, 600, white(0xF0), 22.0);
+            ui.text_mid(44.0, y + 14.0, &p.name, 12.5, 600, white(0xF5), w - 76.0);
+            ui.text_mid(44.0, y + 31.0, &p.detail, 11.0, 400, white(0xA0), w - 76.0);
+            if is_cur {
+                ui.glyph(w - 16.0, y + ROW_H / 2.0, '\u{E73E}', 12.0, (0x4C, 0xC2, 0xFF, 0xFF));
+            }
+            y += ROW_H;
+        }
+        if self.profiles.is_empty() {
+            let msg = if crate::i18n::lang() == crate::i18n::Lang::ZhCn { "未找到键盘布局" } else { "No keyboard layouts" };
+            ui.text_mid(10.0, y + 18.0, msg, 12.0, 400, white(0x99), w - 20.0);
+            y += 38.0;
+        }
+        y += 4.0;
+        ui.divider(y);
+        y += 6.0;
+        if ui.hit(ID_SETTINGS, 0.0, y, w, 34.0) {
+            ui.fill(0.0, y, w, 34.0, 4.0, white(0x12));
+        }
+        ui.glyph(22.0, y + 17.0, '\u{E713}', 13.0, white(0xD0));
+        ui.text_mid(44.0, y + 17.0, crate::i18n::t("Language settings"), 12.0, 400, white(0xEC), w - 50.0);
+        y + 34.0
     }
 
     fn pick_with(&mut self, index: usize, activate: impl FnOnce(&LayoutProfile) -> bool) -> Cmd {
@@ -182,14 +257,25 @@ impl KeyboardLayoutFly {
 
 impl Content for KeyboardLayoutFly {
     fn width(&self) -> f32 {
-        320.0 + 2.0 * 8.0 + 2.0 * 13.0
+        if self.win_style { 272.0 + 2.0 * crate::flyout::MARGIN } else { 320.0 + 2.0 * 8.0 + 2.0 * 13.0 }
     }
 
     fn padding(&self) -> (f32, f32) {
-        (8.0, 10.0)
+        if self.win_style { (6.0, 8.0) } else { (8.0, 10.0) }
+    }
+
+    fn panel_radius(&self) -> f32 {
+        if self.win_style { 8.0 } else { 16.0 }
+    }
+
+    fn panel_fill(&self) -> (u8, u8, u8, u8) {
+        if self.win_style { (0x24, 0x24, 0x28, 0xF6) } else { (0x1C, 0x1C, 0x1F, 0xF2) }
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
+        if self.win_style {
+            return self.draw_win(ui);
+        }
         let w = ui.w;
         let zh = crate::i18n::lang() == crate::i18n::Lang::ZhCn;
         let title = if zh { "键盘布局" } else { "Keyboard layout" };
@@ -253,6 +339,17 @@ mod tests {
             badge: badge.into(),
             badge_green: false,
         }
+    }
+
+    #[test]
+    fn active_match_picks_pinyin_over_wechat_for_same_langid() {
+        let wechat = profile(0x0804, GUID::zeroed(), "微信输入法");
+        let pinyin = profile(0x0804, GUID::zeroed(), "微软拼音");
+        let list = vec![wechat, pinyin];
+        assert_eq!(match_active_index(&list, Some((0, "微软拼音".into())), 0x0804), Some(1));
+        assert_eq!(match_active_index(&list, Some((0, "微信输入法".into())), 0x0804), Some(0));
+        // Unknown profile description falls back to first of that language, not an out-of-bounds index.
+        assert_eq!(match_active_index(&list, Some((0, "其他输入法".into())), 0x0804), Some(0));
     }
 
     #[test]

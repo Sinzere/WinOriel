@@ -26,6 +26,7 @@ mod fly_cc;
 mod fly_layout;
 mod fly_settings;
 mod fly_tray;
+mod fly_win;
 mod launchpad;
 mod fly_wifi;
 mod flyout;
@@ -35,7 +36,6 @@ mod genie_gpu;
 mod gfx;
 mod menu;
 mod menubar;
-mod native_bar;
 mod picker;
 mod power;
 mod shell;
@@ -291,26 +291,27 @@ impl App {
     /// primary dock's status capsule is used.
     fn toggle_flyout_at(&mut self, kind: menubar::Extra, right_px: i32, anchor: Option<(i32, i32)>) {
         let anchor = anchor.or_else(|| self.dock.status_flyout_anchor(kind));
-        // Capsule taskbar: system status items open native Windows panels only, never falling back to the
-        // look-alike self-drawn flyouts. Classic dock + top menu bar keeps its own anchored flyouts.
-        if self.dock.config().dock_style == "capsule" {
-            if let Some(target) = native_bar::native_target_for(kind) {
-                self.close_flyout();
-                crate::picker::hide();
-                crate::fan::hide();
-                if let Some((right, top)) = anchor {
-                    native_bar::request_panel(target, right, top, self.dock.dpi);
-                }
-                return;
+        // Capsule taskbar: self-drawn panels styled after Windows 11's native flyouts (instant placement above
+        // the slot, no UIA or native shell window tracking). Classic dock + top menu bar keeps its own panels.
+        let capsule = self.dock.config().dock_style == "capsule";
+        let kind = if capsule {
+            match kind {
+                menubar::Extra::Wifi | menubar::Extra::Battery | menubar::Extra::ControlCenter => menubar::Extra::ControlCenter,
+                other => other,
             }
-        }
-        native_bar::hide_tray_overflow();
+        } else {
+            kind
+        };
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
         self.close_flyout();
         if same {
             return;
         }
         let content: Box<dyn flyout::Content> = match kind {
+            menubar::Extra::ControlCenter if capsule => Box::new(fly_win::WinQuickSettings::new()),
+            menubar::Extra::Calendar if capsule => Box::new(fly_win::WinNotificationCenter::new()),
+            menubar::Extra::Tray if capsule => Box::new(fly_tray::TrayFly::new_win()),
+            menubar::Extra::KeyboardLayout if capsule => Box::new(fly_layout::KeyboardLayoutFly::new_win()),
             menubar::Extra::Battery => Box::new(fly_battery::BatteryFly::new()),
             menubar::Extra::Wifi => Box::new(fly_wifi::WifiFly::new()),
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
@@ -711,9 +712,18 @@ impl App {
                         }
                         flyout::Cmd::Settings => self.open_settings(),
                         flyout::Cmd::OpenWifi => {
-                            let anchor = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Wifi).map(|(_, r)| r));
-                            if let Some(r) = anchor.or_else(|| self.dock.status_flyout_anchor(menubar::Extra::Wifi).map(|(r, _)| r)) {
-                                self.toggle_flyout(menubar::Extra::Wifi, r);
+                            // Capsule Wi-Fi tile chevron opens the real Wi-Fi list flyout directly (Wi-Fi slot
+                            // itself maps to Quick Settings above, so bypass toggle_flyout to avoid a loop).
+                            if self.dock.config().dock_style == "capsule" {
+                                if let Some((right, top)) = self.dock.status_flyout_anchor(menubar::Extra::Wifi) {
+                                    let dpi = self.dock.dpi;
+                                    self.fly = Some(flyout::Flyout::open_above(menubar::Extra::Wifi, Box::new(fly_wifi::WifiFly::new()), right, top, dpi));
+                                }
+                            } else {
+                                let anchor = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Wifi).map(|(_, r)| r));
+                                if let Some(r) = anchor.or_else(|| self.dock.status_flyout_anchor(menubar::Extra::Wifi).map(|(r, _)| r)) {
+                                    self.toggle_flyout(menubar::Extra::Wifi, r);
+                                }
                             }
                         }
                         _ => {}

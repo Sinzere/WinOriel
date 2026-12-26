@@ -316,6 +316,21 @@ struct ActiveProfile {
     is_ime: bool,
 }
 
+/// Active input profile's `(hkl, description)` from Windows' InputSwitch control. For a TSF IME `hkl == 0`
+/// and `description` is what distinguishes profiles sharing langid 0x0804 (e.g. 微信输入法 vs 微软拼音).
+pub fn active_profile_signature() -> Option<(usize, String)> {
+    INPUT_SWITCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = input_switch::create();
+        }
+        let control = slot.as_ref()?;
+        let data = input_switch::current_profile(control)?;
+        let desc = unsafe { read_wide(data.description) }.unwrap_or_default();
+        Some((data.hkl, desc))
+    })
+}
+
 fn active_input_profile() -> Option<ActiveProfile> {
     INPUT_SWITCH.with(|slot| {
         let mut slot = slot.borrow_mut();

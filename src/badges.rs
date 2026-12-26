@@ -34,6 +34,8 @@ type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Finalize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ColText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 type ColI64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+type ColBlob = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
+type ColBytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 
 /// Size and write time of the database and its write-ahead log: unchanged means no toast came or went.
 type DbSig = [(u64, Option<std::time::SystemTime>); 2];
@@ -109,6 +111,124 @@ fn read_toasts(db_path: &str) -> Vec<(String, i64)> {
     list
 }
 
+// ---------- toast card text for the self-drawn notification center
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastNote {
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub time: i64,
+}
+
+static LAST_NOTES: std::sync::Mutex<Option<(DbSig, Vec<ToastNote>)>> = std::sync::Mutex::new(None);
+
+/// Action Center toast cards (app id, parsed title/body text and FILETIME arrival), newest first.
+/// Cached by the database signature so periodic polls on a worker cost nothing while idle.
+pub fn toast_notes(limit: usize) -> Vec<ToastNote> {
+    let db_path = format!("{}\\Microsoft\\Windows\\Notifications\\wpndatabase.db", std::env::var("LOCALAPPDATA").unwrap_or_default());
+    let Some(sig) = db_sig(&db_path) else { return Vec::new() };
+    if let Some((s, l)) = LAST_NOTES.lock().ok().as_deref().and_then(|g| g.as_ref()) {
+        if *s == sig {
+            return l.clone();
+        }
+    }
+    let list = read_toast_notes(&db_path, limit.clamp(1, 50) as i32);
+    if let Ok(mut g) = LAST_NOTES.lock() {
+        *g = Some((sig, list.clone()));
+    }
+    list
+}
+
+fn read_toast_notes(db_path: &str, limit: i32) -> Vec<ToastNote> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("winsqlite3.dll")) else { return out };
+        macro_rules! f {
+            ($name:expr, $t:ty) => {
+                match GetProcAddress(lib, $name) {
+                    Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
+                    None => return out,
+                }
+            };
+        }
+        let open: Open = f!(s!("sqlite3_open_v2"), Open);
+        let close: Close = f!(s!("sqlite3_close"), Close);
+        let busy: Busy = f!(s!("sqlite3_busy_timeout"), Busy);
+        let prepare: Prepare = f!(s!("sqlite3_prepare_v2"), Prepare);
+        let step: Step = f!(s!("sqlite3_step"), Step);
+        let finalize: Finalize = f!(s!("sqlite3_finalize"), Finalize);
+        let col_text: ColText = f!(s!("sqlite3_column_text"), ColText);
+        let col_i64: ColI64 = f!(s!("sqlite3_column_int64"), ColI64);
+        let col_blob: ColBlob = f!(s!("sqlite3_column_blob"), ColBlob);
+        let col_bytes: ColBytes = f!(s!("sqlite3_column_bytes"), ColBytes);
+
+        let Ok(path) = CString::new(db_path) else { return out };
+        let mut db = std::ptr::null_mut();
+        if open(path.as_ptr(), &mut db, 1 /* READONLY */, std::ptr::null()) != 0 {
+            if !db.is_null() {
+                close(db);
+            }
+            return out;
+        }
+        busy(db, 150);
+        let sql = format!("select h.PrimaryId, n.ArrivalTime, n.Payload from Notification n join NotificationHandler h on h.RecordId = n.HandlerId where n.Type = 'toast' order by n.ArrivalTime desc limit {limit}");
+        let Ok(csql) = CString::new(sql) else { close(db); return out };
+        let mut st = std::ptr::null_mut();
+        if prepare(db, csql.as_ptr(), -1, &mut st, std::ptr::null_mut()) == 0 {
+            while step(st) == 100 {
+                let t = col_text(st, 0);
+                let app = if t.is_null() { String::new() } else { CStr::from_ptr(t).to_string_lossy().into_owned() };
+                let n = col_bytes(st, 2).max(0) as usize;
+                let p = col_blob(st, 2) as *const u8;
+                let xml = if p.is_null() || n == 0 { String::new() } else { decode_payload(std::slice::from_raw_parts(p, n)) };
+                let texts = parse_toast_texts(&xml);
+                let title = texts.first().cloned().unwrap_or_default();
+                let body = texts.get(1).cloned().unwrap_or_default();
+                out.push(ToastNote { app, title, body, time: col_i64(st, 1) });
+            }
+            finalize(st);
+        }
+        close(db);
+    }
+    out
+}
+
+/// `Notification.Payload` is a UTF-8 or UTF-16LE XML blob depending on Windows build.
+fn decode_payload(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) || (bytes.len() > 3 && bytes[0] != 0 && bytes[1] == 0) {
+        let u: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u).trim_start_matches('\u{FEFF}').to_string()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Pull the visible `<text>` strings out of a Windows toast XML payload (skipping attribution lines).
+fn parse_toast_texts(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<text") {
+        let chunk = &rest[i + 5..];
+        let Some(gt) = chunk.find('>') else { break };
+        let tag_attrs = &chunk[..gt];
+        let after = &chunk[gt + 1..];
+        let Some(end) = after.find("</text>") else { break };
+        if !tag_attrs.contains("attribution") {
+            let s = xml_unescape(after[..end].trim());
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+        rest = &after[end + 7..];
+    }
+    out
+}
+
 // ---------- when each app was last looked at, so toasts already seen don't keep a badge up
 
 pub struct Seen {
@@ -161,5 +281,25 @@ impl Seen {
     pub fn mark(&mut self, app: &str) {
         self.map.insert(app.to_lowercase(), now_filetime());
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod toast_text_tests {
+    use super::{decode_payload, parse_toast_texts};
+
+    #[test]
+    fn payload_decodes_utf8_and_utf16le() {
+        let xml = "<toast><visual><binding><text>Hello</text></binding></visual></toast>";
+        assert_eq!(decode_payload(xml.as_bytes()), xml);
+        let mut u16le: Vec<u8> = vec![0xFF, 0xFE];
+        for ch in xml.encode_utf16() { u16le.extend(ch.to_le_bytes()); }
+        assert_eq!(decode_payload(&u16le), xml);
+    }
+
+    #[test]
+    fn texts_extract_title_body_and_skip_attribution() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text placement="attribution">Source</text><text>Title &amp; Co</text><text>Body &lt;1&gt;</text></binding></visual></toast>"#;
+        assert_eq!(parse_toast_texts(xml), vec!["Title & Co".to_string(), "Body <1>".to_string()]);
     }
 }

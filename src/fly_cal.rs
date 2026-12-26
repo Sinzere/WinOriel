@@ -21,18 +21,18 @@ fn leap(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-fn days_in(y: i32, m: i32) -> i32 {
+pub(crate) fn days_in(y: i32, m: i32) -> i32 {
     [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(m - 1) as usize]
 }
 
 /// 0 = Sunday (Sakamoto).
-fn weekday(y: i32, m: i32, d: i32) -> i32 {
+pub(crate) fn weekday(y: i32, m: i32, d: i32) -> i32 {
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let y = if m < 3 { y - 1 } else { y };
     (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d).rem_euclid(7)
 }
 
-fn today() -> (i32, i32, i32) {
+pub(crate) fn today() -> (i32, i32, i32) {
     let t = unsafe { GetLocalTime() };
     (t.wYear as i32, t.wMonth as i32, t.wDay as i32)
 }
