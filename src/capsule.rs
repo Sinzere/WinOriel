@@ -11,15 +11,15 @@ use crate::menubar::Net;
 use crate::system_stats::{BatteryStatus, SystemStats};
 
 /// Capsule height in DIPs; the corner radius is half of it, so both ends are full semicircles.
-pub const CAPSULE_HEIGHT: f64 = 48.0;
+pub const CAPSULE_HEIGHT: f64 = 38.0;
 /// Gap between the app capsule and the status capsule in DIPs.
-pub const CAPSULE_GAP: f64 = 12.0;
+pub const CAPSULE_GAP: f64 = 8.0;
 /// Horizontal inset of an icon from the app capsule's rounded ends in DIPs.
-pub const APPS_CAPSULE_PAD: f64 = 14.0;
+pub const APPS_CAPSULE_PAD: f64 = 11.0;
 /// App icon edge length inside the capsule in DIPs.
-pub const CAPSULE_ICON: f64 = 30.0;
+pub const CAPSULE_ICON: f64 = 22.0;
 /// Gap between neighbouring app icons in DIPs.
-pub const CAPSULE_ICON_GAP: f64 = 9.0;
+pub const CAPSULE_ICON_GAP: f64 = 7.0;
 
 /// Horizontal inset of the status content from either capsule end in DIPs. Sits well inside the
 /// 24 DIP semicircular cap, so neither the icons nor the text enter the rounded ends.
@@ -832,6 +832,17 @@ mod tests {
         let cap_x = r - (r * r - dy * dy).sqrt();
         assert!(SIDE_PAD >= 16.0);
         assert!(SIDE_PAD > cap_x + 8.0);
+    }
+
+    #[test]
+    fn compact_capsule_keeps_running_dot_and_status_hover_clearances() {
+        // Dock draws the 3 DIP running pill 2.5 DIP below the bottom-anchored icon; leave >= 2 DIP below it.
+        let bottom_room = (CAPSULE_HEIGHT - CAPSULE_ICON) / 2.0;
+        assert!(bottom_room >= 2.5 + 3.0 + 2.0, "bottom room {bottom_room} crowds the running indicator");
+        // Status hover pill is painted 30 DIP tall; keep at least 4 DIP to the capsule edge on each side.
+        let (h, icon, icon_gap) = (CAPSULE_HEIGHT, CAPSULE_ICON, CAPSULE_ICON_GAP);
+        assert!(h >= 30.0 + 8.0);
+        assert!(icon >= 20.0 && icon_gap >= 5.0);
     }
 
     /// Render the status capsule to target/capsule_status.png (cargo test capsule_snapshot -- --ignored).
