@@ -1,0 +1,7 @@
+target/
+testenv/
+.acl-recovery/
+.claude/
+NOTES.md
+/docs/bugsnote.md
+/docs/LESSONS.md

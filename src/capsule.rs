@@ -1,0 +1,777 @@
+//! Capsule taskbar geometry and painting: one dark pill for app icons, one for system status
+//! (metrics plus the menu bar's status items).
+
+use tiny_skia::{
+    Color, FillRule, FilterQuality, LineCap, Paint, Path, PathBuilder, PixmapMut, PixmapPaint, Stroke,
+    Transform,
+};
+
+use crate::gfx::{self, Font};
+use crate::menubar::Net;
+use crate::system_stats::{BatteryStatus, SystemStats};
+
+/// Capsule height in DIPs; the corner radius is half of it, so both ends are full semicircles.
+pub const CAPSULE_HEIGHT: f64 = 48.0;
+/// Gap between the app capsule and the status capsule in DIPs.
+pub const CAPSULE_GAP: f64 = 12.0;
+/// Horizontal inset of an icon from the app capsule's rounded ends in DIPs.
+pub const APPS_CAPSULE_PAD: f64 = 14.0;
+/// App icon edge length inside the capsule in DIPs.
+pub const CAPSULE_ICON: f64 = 30.0;
+/// Gap between neighbouring app icons in DIPs.
+pub const CAPSULE_ICON_GAP: f64 = 9.0;
+
+/// Horizontal inset of the status content from either capsule end in DIPs. Sits well inside the
+/// 24 DIP semicircular cap, so neither the icons nor the text enter the rounded ends.
+const SIDE_PAD: f64 = 16.0;
+const ICON_SIZE: f64 = 16.0;
+const BATTERY_W: f64 = 22.0;
+const ICON_GAP: f64 = 6.0;
+const SEG_GAP: f64 = 10.0;
+const CLOCK_GAP: f64 = 5.0;
+const TEXT_SIZE: f64 = 13.0;
+const GLYPH_PX: f64 = 15.0;
+const VALUE_WEIGHT: i32 = 600;
+const CLOCK_WEIGHT: i32 = 500;
+const VALUE_ALPHA: f32 = 0.95;
+const CLOCK_DATE_ALPHA: f32 = 0.84;
+const CLOCK_TIME_ALPHA: f32 = 0.95;
+/// Room on each side of a clickable status item for its hover pill and hit test.
+const SLOT_PAD: f64 = 5.0;
+const NET_BANG: f64 = 5.0;
+
+/// Which menu bar status items are enabled by config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusOptions {
+    pub tray: bool,
+    pub ai: bool,
+    pub battery_pct: bool,
+}
+
+/// A clickable item in the status capsule, mapped back to the menu bar extra it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusSlot {
+    Tray,
+    Ai,
+    Battery,
+    Wifi,
+    Apps,
+    Search,
+    ControlCenter,
+    Calendar,
+}
+
+impl StatusSlot {
+    pub fn extra(self) -> crate::menubar::Extra {
+        match self {
+            StatusSlot::Tray => crate::menubar::Extra::Tray,
+            StatusSlot::Ai => crate::menubar::Extra::Ai,
+            StatusSlot::Battery => crate::menubar::Extra::Battery,
+            StatusSlot::Wifi => crate::menubar::Extra::Wifi,
+            StatusSlot::Apps => crate::menubar::Extra::Launchpad,
+            StatusSlot::Search => crate::menubar::Extra::Spotlight,
+            StatusSlot::ControlCenter => crate::menubar::Extra::ControlCenter,
+            StatusSlot::Calendar => crate::menubar::Extra::Calendar,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconKind {
+    Cpu,
+    Memory,
+    Battery,
+    Tray,
+    Ai,
+    Wifi,
+    Apps,
+    Search,
+    Cc,
+    Clock,
+}
+
+struct Item {
+    icon: IconKind,
+    slot: Option<StatusSlot>,
+    texts: Vec<String>,
+    battery: Option<BatteryStatus>,
+    ai: Option<(Option<f64>, bool)>,
+}
+
+
+
+fn font(size: f64, weight: i32, dpi: f64) -> Font {
+    Font { face: gfx::ui_face(), px: (size * dpi).round().max(1.0) as i32, weight }
+}
+
+fn glyph_font(size: f64, dpi: f64) -> Font {
+    Font { face: gfx::ICONS, px: (size * dpi).round().max(1.0) as i32, weight: 400 }
+}
+
+fn text_width_dip(s: &str, f: Font, dpi: f64) -> f64 {
+    gfx::smooth_text_width(s, f) / dpi
+}
+
+fn ai_badge() -> Option<(String, Option<f64>, bool)> {
+    let s = crate::ai_usage::summary()?;
+    if s.providers().next().is_none() {
+        return None;
+    }
+    let rate = s.active_rate();
+    let pct = s.worst_pct();
+    let label = if let Some(r) = rate {
+        crate::i18n::fmt!("{}/s", "{}/秒", crate::ai_usage::compact(r))
+    } else {
+        pct.map(|p| format!("{p:.0}%")).unwrap_or_default()
+    };
+    Some((label, pct, rate.is_some()))
+}
+
+fn battery_label(stats: &SystemStats, opts: &StatusOptions) -> String {
+    match stats.battery.as_ref() {
+        Some(b) if opts.battery_pct || (b.percent <= 20 && !b.plugged_in) => stats.battery_text().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Computer resource usage items (CPU and memory), shown in their own capsule between the app and device capsules.
+fn resource_items(stats: &SystemStats) -> Vec<Item> {
+    let mut out = Vec::new();
+    if let Some(text) = stats.cpu_text() {
+        out.push(Item { icon: IconKind::Cpu, slot: None, texts: vec![text], battery: None, ai: None });
+    }
+    if let Some(text) = stats.memory_text() {
+        out.push(Item { icon: IconKind::Memory, slot: None, texts: vec![text], battery: None, ai: None });
+    }
+    out
+}
+
+/// Device / menu-bar status items shown in the right-hand capsule.
+fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
+    let mut out = Vec::new();
+    if opts.tray {
+        out.push(Item { icon: IconKind::Tray, slot: Some(StatusSlot::Tray), texts: vec!["\u{E70E}".into()], battery: None, ai: None });
+    }
+    if opts.ai {
+        if let Some((label, pct, live)) = ai_badge() {
+            out.push(Item { icon: IconKind::Ai, slot: Some(StatusSlot::Ai), texts: vec![label], battery: None, ai: Some((pct, live)) });
+        }
+    }
+    if let Some(b) = stats.battery.clone() {
+        out.push(Item {
+            icon: IconKind::Battery,
+            slot: Some(StatusSlot::Battery),
+            texts: vec![battery_label(stats, opts)],
+            battery: Some(b),
+            ai: None,
+        });
+    }
+    let _ = net;
+    out.push(Item { icon: IconKind::Wifi, slot: Some(StatusSlot::Wifi), texts: Vec::new(), battery: None, ai: None });
+    out.push(Item { icon: IconKind::Apps, slot: Some(StatusSlot::Apps), texts: vec!["\u{F0E2}".into()], battery: None, ai: None });
+    out.push(Item { icon: IconKind::Search, slot: Some(StatusSlot::Search), texts: vec!["\u{E721}".into()], battery: None, ai: None });
+    out.push(Item { icon: IconKind::Cc, slot: Some(StatusSlot::ControlCenter), texts: Vec::new(), battery: None, ai: None });
+    out.push(Item {
+        icon: IconKind::Clock,
+        slot: Some(StatusSlot::Calendar),
+        texts: vec![stats.date_text(), stats.time_text()],
+        battery: None,
+        ai: None,
+    });
+    out
+}
+
+fn item_width(item: &Item, dpi: f64) -> f64 {
+    match item.icon {
+        IconKind::Cpu | IconKind::Memory => {
+            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+            ICON_SIZE + ICON_GAP + item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum::<f64>()
+        }
+        IconKind::Battery => {
+            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+            let text = item.texts.first().map(String::as_str).unwrap_or("");
+            if text.is_empty() { BATTERY_W } else { BATTERY_W + ICON_GAP + text_width_dip(text, f, dpi) }
+        }
+        IconKind::Tray => {
+            let f = glyph_font(11.0, dpi);
+            item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
+        }
+        IconKind::Apps | IconKind::Search => {
+            let f = glyph_font(GLYPH_PX, dpi);
+            item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
+        }
+        IconKind::Ai => {
+            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+            let text = item.texts.first().map(String::as_str).unwrap_or("");
+            if text.is_empty() { 14.0 } else { 14.0 + 5.0 + text_width_dip(text, f, dpi) }
+        }
+        IconKind::Wifi => 17.0,
+        IconKind::Cc => 17.0,
+        IconKind::Clock => {
+            let f = font(TEXT_SIZE, CLOCK_WEIGHT, dpi);
+            let mut w = 0.0;
+            if let Some(date) = item.texts.first() {
+                w += text_width_dip(date, f, dpi);
+            }
+            if let Some(time) = item.texts.get(1) {
+                w += CLOCK_GAP + text_width_dip(time, f, dpi);
+            }
+            w
+        }
+    }
+}
+
+fn content_width(items: &[Item], dpi: f64) -> f64 {
+    let mut w = 2.0 * SIDE_PAD;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            w += SEG_GAP;
+        }
+        w += item_width(item, dpi);
+    }
+    w
+}
+
+/// Width of the computer resource capsule in DIPs for `stats`; zero when neither CPU nor memory is available.
+pub fn resource_width(stats: &SystemStats, dpi: f64) -> f64 {
+    let dpi = dpi.max(0.5);
+    let list = resource_items(stats);
+    if list.is_empty() {
+        return 0.0;
+    }
+    content_width(&list, dpi).max(CAPSULE_HEIGHT)
+}
+
+/// Width of the device status capsule in DIPs for `stats`.
+pub fn status_width(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64) -> f64 {
+    let dpi = dpi.max(0.5);
+    content_width(&items(stats, opts, net), dpi).max(CAPSULE_HEIGHT)
+}
+
+/// Clickable slot rectangles in capsule-local DIPs: (slot, left, width).
+pub fn status_slots(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64) -> Vec<(StatusSlot, f64, f64)> {
+    let dpi = dpi.max(0.5);
+    let list = items(stats, opts, net);
+    let mut out = Vec::new();
+    let mut cx = SIDE_PAD;
+    for item in &list {
+        let w = item_width(item, dpi);
+        if let Some(slot) = item.slot {
+            out.push((slot, cx - SLOT_PAD, w + SLOT_PAD * 2.0));
+        }
+        cx += w + SEG_GAP;
+    }
+    out
+}
+
+/// Which status slot is under `local_x` DIPs from the capsule's left edge.
+pub fn status_slot_at(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64, local_x: f64) -> Option<StatusSlot> {
+    status_slots(stats, opts, net, dpi)
+        .into_iter()
+        .find(|(_, x, w)| local_x >= *x && local_x < *x + *w)
+        .map(|(slot, _, _)| slot)
+}
+
+fn fill(pm: &mut PixmapMut, path: &Path, tf: Transform, color: Color) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color(color);
+    pm.fill_path(path, &paint, FillRule::Winding, tf, None);
+}
+
+fn stroke(pm: &mut PixmapMut, path: &Path, tf: Transform, color: Color, stroke: &Stroke) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color(color);
+    pm.stroke_path(path, &paint, stroke, tf, None);
+}
+
+fn draw_text(
+    pm: &mut PixmapMut,
+    origin: Transform,
+    text: &str,
+    f: Font,
+    x: f64,
+    cy: f32,
+    dpi: f32,
+    opacity: f32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(pix) = gfx::smooth_text(text, f) else { return };
+    let y = cy - pix.height() as f32 / dpi / 2.0;
+    let tf = origin.pre_translate(x as f32, y).pre_scale(1.0 / dpi, 1.0 / dpi);
+    let pp = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
+    pm.draw_pixmap(0, 0, pix.as_ref(), &pp, tf, None);
+}
+
+fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item, net: Net) {
+    let cx = left + (ICON_SIZE / 2.0) as f32;
+    let top = cy - (ICON_SIZE / 2.0) as f32;
+    let white = Color::from_rgba8(255, 255, 255, 246);
+    match item.icon {
+        IconKind::Cpu => {
+            let blue = Color::from_rgba8(255, 132, 10, 255); // RGB (10, 132, 255)
+            if let Some(tile) = gfx::rrect(left, top, ICON_SIZE as f32, ICON_SIZE as f32, 4.5) {
+                fill(pm, &tile, tf, blue);
+            }
+            let st = Stroke { width: 1.35, line_cap: LineCap::Round, ..Default::default() };
+            if let Some(chip) = gfx::rrect(cx - 3.3, cy - 3.3, 6.6, 6.6, 1.2) {
+                stroke(pm, &chip, tf, white, &st);
+            }
+            if let Some(dot) = gfx::rrect(cx - 1.0, cy - 1.0, 2.0, 2.0, 0.6) {
+                fill(pm, &dot, tf, white);
+            }
+        }
+        IconKind::Memory => {
+            let purple = Color::from_rgba8(222, 82, 175, 255); // RGB (175, 82, 222)
+            if let Some(tile) = gfx::rrect(left, top, ICON_SIZE as f32, ICON_SIZE as f32, 4.5) {
+                fill(pm, &tile, tf, purple);
+            }
+            for i in 0..3 {
+                let bx = left + 4.675 + i as f32 * 2.45;
+                if let Some(bar) = gfx::rrect(bx, cy - 3.4, 1.75, 6.8, 0.85) {
+                    fill(pm, &bar, tf, white);
+                }
+            }
+        }
+        IconKind::Battery => {
+            // Windows 11 taskbar battery: horizontal outline, terminal nub, proportional fill and a bolt when charging.
+            let (bw, bh) = (19.0, 12.0);
+            let (bx, by) = (left, cy - bh / 2.0);
+            let st = Stroke { width: 1.35, line_cap: LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+            if let Some(outline) = gfx::rrect(bx + 0.7, by + 0.7, bw - 1.4, bh - 1.4, 2.4) {
+                stroke(pm, &outline, tf, Color::from_rgba8(255, 255, 255, 0xC8), &st);
+            }
+            if let Some(nub) = gfx::rrect(bx + bw + 0.2, cy - 2.1, 2.0, 4.2, 1.0) {
+                fill(pm, &nub, tf, Color::from_rgba8(255, 255, 255, 0xC8));
+            }
+            if let Some(b) = &item.battery {
+                let pct = f32::from(b.percent.min(100)) / 100.0;
+                let iw = ((bw - 5.0) * pct).max(if pct > 0.0 { 1.5 } else { 0.0 });
+                let color = if b.charging {
+                    Color::from_rgba8(0x59, 0xC7, 0x34, 255) // Windows charging green
+                } else if b.percent <= 10 && !b.plugged_in {
+                    Color::from_rgba8(0x3A, 0x45, 0xFF, 255)
+                } else if b.percent <= 20 && !b.plugged_in {
+                    Color::from_rgba8(0x0A, 0x9F, 0xFF, 255)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 0xF0)
+                };
+                if iw > 0.05 {
+                    if let Some(level) = gfx::rrect(bx + 2.5, by + 2.5, iw, bh - 5.0, 1.2) {
+                        fill(pm, &level, tf, color);
+                    }
+                }
+                if b.plugged_in {
+                    let (cx0, cy0) = (bx + bw / 2.0, cy);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(cx0 + 1.0, cy0 - 4.8);
+                    pb.line_to(cx0 - 2.4, cy0 + 0.6);
+                    pb.line_to(cx0 - 0.2, cy0 + 0.6);
+                    pb.line_to(cx0 - 1.0, cy0 + 4.8);
+                    pb.line_to(cx0 + 2.4, cy0 - 0.6);
+                    pb.line_to(cx0 + 0.2, cy0 - 0.6);
+                    pb.close();
+                    if let Some(bolt) = pb.finish() {
+                        fill(pm, &bolt, tf, Color::from_rgba8(255, 255, 255, 255));
+                    }
+                }
+            }
+        }
+        IconKind::Clock => {}
+        IconKind::Ai => {
+            if let Some((pct, live)) = item.ai {
+                draw_ai_ring(pm, tf, left + 7.0, cy, 6.0, pct, live);
+            }
+        }
+        IconKind::Wifi => draw_net(pm, tf, left, cy, net),
+        IconKind::Cc => draw_cc(pm, tf, left, cy),
+        IconKind::Tray | IconKind::Apps | IconKind::Search => {}
+    }
+}
+
+fn draw_ai_ring(pm: &mut PixmapMut, tf: Transform, cx: f32, cy: f32, r: f32, pct: Option<f64>, live: bool) {
+    let ring = |pm: &mut PixmapMut, from: f32, to: f32, color: Color| {
+        let mut pb = PathBuilder::new();
+        let n = ((to - from) / 0.12).ceil().max(2.0) as usize;
+        for i in 0..=n {
+            let t = from + (to - from) * i as f32 / n as f32;
+            let (x, y) = (cx + r * t.sin(), cy - r * t.cos());
+            if i == 0 { pb.move_to(x, y); } else { pb.line_to(x, y); }
+        }
+        if let Some(p) = pb.finish() {
+            let st = Stroke { width: 1.8, line_cap: LineCap::Round, ..Default::default() };
+            stroke(pm, &p, tf, color, &st);
+        }
+    };
+    let tau = std::f32::consts::TAU;
+    ring(pm, 0.0, tau, Color::from_rgba8(255, 255, 255, 0x55));
+    if let Some(p) = pct.filter(|p| *p > 0.0) {
+        let (r_, g, b) = crate::fly_ai::level(p);
+        ring(pm, 0.0, tau * (p.min(100.0) / 100.0) as f32, Color::from_rgba8(b, g, r_, 255));
+    }
+    if live {
+        if let Some(c) = PathBuilder::from_circle(cx, cy, 2.2) {
+            fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 0xF0));
+        }
+    }
+}
+
+fn draw_net(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, net: Net) {
+    let (w, h) = (17.0, 12.5);
+    let y = cy - h / 2.0;
+    match net {
+        Net::Wired => draw_glyph_shape(pm, tf, "\u{E839}", left, cy),
+        Net::Wifi(b) => draw_wifi(pm, tf, left, y, w, h, b, false),
+        Net::WifiLimited => {
+            draw_wifi(pm, tf, left, y, w, h, 0, true);
+            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
+        }
+        Net::WiredLimited => {
+            draw_glyph_shape(pm, tf, "\u{E839}", left, cy);
+            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
+        }
+        Net::Off => draw_wifi_slashed(pm, tf, left, y, w, h),
+    }
+}
+
+fn draw_glyph_shape(pm: &mut PixmapMut, tf: Transform, ch: &str, x: f32, cy: f32) {
+    // The glyph is rasterized at a nominal 15 DIP and drawn through the DIP transform directly.
+    let Some(pix) = gfx::smooth_text(ch, Font { face: gfx::ICONS, px: 30, weight: 400 }) else { return };
+    let s = 15.0 / pix.height() as f32;
+    pm.draw_pixmap(0, 0, pix.as_ref(), &PixmapPaint::default(), tf.pre_translate(x, cy - 7.5).pre_scale(s, s), None);
+}
+
+fn draw_wifi(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
+    // Windows 11 Wi-Fi: three concentric arcs over the dot, with missing bars dimmed.
+    let (cx, cy) = (x + w / 2.0, y + h * 0.92);
+    let width = (h * 0.15).max(1.2);
+    let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
+    let s45 = std::f32::consts::FRAC_1_SQRT_2;
+    for i in 1..=3u8 {
+        let r = h * (0.06 + 0.29 * i as f32);
+        let (x0, y0, x1) = (cx - r * s45, cy - r * s45, cx + r * s45);
+        let k = 0.5523 * r;
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.cubic_to(x0 + k * s45, y0 - k * s45, x1 - k * s45, y0 - k * s45, x1, y0);
+        let lit = !off && bars >= i;
+        if let Some(p) = pb.finish() {
+            stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, if lit { 255 } else { 0x4D }), &st);
+        }
+    }
+    let dot = (h * 0.11).max(1.2);
+    if let Some(c) = PathBuilder::from_circle(cx, cy - dot, dot) {
+        fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, if !off && bars >= 1 { 255 } else { 0x4D }));
+    }
+}
+
+fn draw_wifi_slashed(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32) {
+    draw_wifi(pm, tf, x, y, w, h, 0, true);
+    let width = (h * 0.14).max(1.2);
+    let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
+    let (cx, s) = (x + w / 2.0, h * 0.45);
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - s, y + h * 0.02);
+    pb.line_to(cx + s, y + h * 1.0);
+    if let Some(p) = pb.finish() {
+        stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, 255), &st);
+    }
+}
+
+fn draw_bang(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, h: f32) {
+    let width = (h * 0.16).max(1.4);
+    let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y + h * 0.12);
+    pb.line_to(x, y + h * 0.58);
+    if let Some(p) = pb.finish() {
+        stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, 255), &st);
+    }
+    if let Some(c) = PathBuilder::from_circle(x, y + h * 0.86, width * 0.62) {
+        fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 255));
+    }
+}
+
+fn draw_cc(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32) {
+    // Windows 11 quick settings: two horizontal sliders with round thumbs.
+    let w = 17.0;
+    let rows = [(cy - 4.2, x + 6.2), (cy + 4.2, x + 11.4)];
+    for (y, kx) in rows {
+        if let Some(p) = gfx::rrect(x, y - 0.75, w, 1.5, 0.75) {
+            fill(pm, &p, tf, Color::from_rgba8(255, 255, 255, 0xCC));
+        }
+        if let Some(c) = PathBuilder::from_circle(kx, y, 2.5) {
+            fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 255));
+        }
+    }
+}
+
+/// Paint the near-black translucent capsule background for `[x, y, w, h]` in DIPs through `base`.
+pub fn draw_capsule(pm: &mut PixmapMut, base: Transform, x: f32, y: f32, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(pill) = gfx::rrect(x, y, w, h, h / 2.0) else { return };
+    // (b, g, r, a): RGB (9, 10, 12) at ~91% alpha; flat fill, no border, gloss or shadow.
+    fill(pm, &pill, base, Color::from_rgba8(12, 10, 9, 232));
+}
+
+/// Paint the computer resource capsule (CPU and memory) at `(x, y)` in DIPs.
+pub fn draw_resource_capsule(
+    pm: &mut PixmapMut,
+    base: Transform,
+    x: f32,
+    y: f32,
+    h: f32,
+    stats: &SystemStats,
+    dpi: f64,
+) {
+    let dpi = dpi.max(0.5);
+    let list = resource_items(stats);
+    if list.is_empty() {
+        return;
+    }
+    let width = resource_width(stats, dpi) as f32;
+    draw_capsule(pm, base, x, y, width, h);
+    let origin = base.pre_translate(x, y);
+    let cy = h / 2.0;
+    let dpi32 = dpi as f32;
+    let mut cx = SIDE_PAD;
+    for (i, item) in list.iter().enumerate() {
+        if i > 0 {
+            cx += SEG_GAP;
+        }
+        let w = item_width(item, dpi);
+        draw_icon(pm, origin, cx as f32, cy, item, Net::Off);
+        let tx = cx + ICON_SIZE + ICON_GAP;
+        let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+        for text in &item.texts {
+            draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
+        }
+        cx += w;
+    }
+}
+
+/// Paint the device status capsule at `(x, y)` in DIPs with the width from [`status_width`].
+pub fn draw_status_capsule(
+    pm: &mut PixmapMut,
+    base: Transform,
+    x: f32,
+    y: f32,
+    h: f32,
+    stats: &SystemStats,
+    opts: &StatusOptions,
+    nets: Net,
+    dpi: f64,
+    hover: Option<StatusSlot>,
+) {
+    let dpi = dpi.max(0.5);
+    let width = status_width(stats, opts, nets, dpi) as f32;
+    draw_capsule(pm, base, x, y, width, h);
+
+    let list = items(stats, opts, nets);
+    let origin = base.pre_translate(x, y);
+    let cy = h / 2.0;
+    let dpi32 = dpi as f32;
+    let mut cx = SIDE_PAD;
+
+    for (i, item) in list.iter().enumerate() {
+        if i > 0 {
+            cx += SEG_GAP;
+        }
+        let w = item_width(item, dpi);
+        if let Some(slot) = item.slot {
+            if hover == Some(slot) {
+                if let Some(pill) = gfx::rrect((cx - SLOT_PAD) as f32, cy - 15.0, (w + SLOT_PAD * 2.0) as f32, 30.0, 8.0) {
+                    fill(pm, &pill, origin, Color::from_rgba8(255, 255, 255, 0x26));
+                }
+            }
+        }
+        let x_dip = cx as f32;
+        match item.icon {
+            IconKind::Cpu | IconKind::Memory => {
+                draw_icon(pm, origin, x_dip, cy, item, nets);
+                let tx = cx + ICON_SIZE + ICON_GAP;
+                let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+                for text in &item.texts {
+                    draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
+                }
+            }
+            IconKind::Battery => {
+                draw_icon(pm, origin, x_dip, cy, item, nets);
+                let text = item.texts.first().map(String::as_str).unwrap_or("");
+                if !text.is_empty() {
+                    let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+                    draw_text(pm, origin, text, f, cx + BATTERY_W + ICON_GAP, cy, dpi32, VALUE_ALPHA);
+                }
+            }
+            IconKind::Clock => {
+                let f = font(TEXT_SIZE, CLOCK_WEIGHT, dpi);
+                let date = item.texts.first().map(String::as_str).unwrap_or("");
+                draw_text(pm, origin, date, f, cx, cy, dpi32, CLOCK_DATE_ALPHA);
+                let time = item.texts.get(1).map(String::as_str).unwrap_or("");
+                let tx = cx + text_width_dip(date, f, dpi) + CLOCK_GAP;
+                draw_text(pm, origin, time, f, tx, cy, dpi32, CLOCK_TIME_ALPHA);
+            }
+            IconKind::Tray | IconKind::Apps | IconKind::Search => {
+                let f = glyph_font(if item.icon == IconKind::Tray { 11.0 } else { GLYPH_PX }, dpi);
+                let text = item.texts.first().map(String::as_str).unwrap_or("");
+                draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+            }
+            IconKind::Ai => {
+                draw_icon(pm, origin, x_dip, cy, item, nets);
+                let text = item.texts.first().map(String::as_str).unwrap_or("");
+                if !text.is_empty() {
+                    let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+                    draw_text(pm, origin, text, f, cx + 14.0 + 5.0, cy, dpi32, VALUE_ALPHA);
+                }
+            }
+            IconKind::Wifi | IconKind::Cc => {
+                draw_icon(pm, origin, x_dip, cy, item, nets);
+            }
+        }
+        cx += w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_stats::ClockInfo;
+
+    fn clock_stats() -> SystemStats {
+        SystemStats {
+            cpu_percent: None,
+            mem_percent: None,
+            mem_used_gb: None,
+            mem_total_gb: None,
+            battery: None,
+            clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
+        }
+    }
+
+    fn default_opts() -> StatusOptions {
+        StatusOptions::default()
+    }
+
+    #[test]
+    fn resource_width_grows_when_cpu_and_memory_appear() {
+        let mut s = clock_stats();
+        assert_eq!(resource_width(&s, 1.0), 0.0);
+        s.cpu_percent = Some(37.0);
+        let with_cpu = resource_width(&s, 1.0);
+        assert!(with_cpu >= CAPSULE_HEIGHT);
+        s.mem_percent = Some(52.0);
+        s.mem_used_gb = Some(8.2);
+        let with_mem = resource_width(&s, 1.0);
+        assert!(with_mem > with_cpu);
+        assert!(status_width(&s, &default_opts(), Net::Off, 1.0) == status_width(&clock_stats(), &default_opts(), Net::Off, 1.0));
+    }
+
+    #[test]
+    fn status_width_grows_as_device_segments_appear() {
+        let s = clock_stats();
+        let clock_only = status_width(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let mut with_battery_stats = s.clone();
+        with_battery_stats.battery = Some(BatteryStatus { percent: 80, plugged_in: false, charging: false });
+        let with_battery = status_width(&with_battery_stats, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        assert!(with_battery > clock_only);
+        let no_tray = status_width(&with_battery_stats, &StatusOptions::default(), Net::Off, 1.0);
+        assert!(with_battery > no_tray);
+    }
+
+    #[test]
+    fn status_width_is_never_smaller_than_the_capsule_height() {
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            let s = clock_stats();
+            assert!(status_width(&s, &default_opts(), Net::Off, dpi) >= CAPSULE_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn charging_battery_does_not_change_width() {
+        let mut a = clock_stats();
+        let mut b = clock_stats();
+        a.battery = Some(BatteryStatus { percent: 55, plugged_in: true, charging: false });
+        b.battery = Some(BatteryStatus { percent: 55, plugged_in: true, charging: true });
+        assert_eq!(status_width(&a, &default_opts(), Net::Off, 1.0), status_width(&b, &default_opts(), Net::Off, 1.0));
+    }
+
+    #[test]
+    fn empty_stats_show_only_the_clock() {
+        let list = items(&clock_stats(), &default_opts(), Net::Off);
+        let clocks: Vec<&Item> = list.iter().filter(|it| it.icon == IconKind::Clock).collect();
+        assert_eq!(clocks.len(), 1);
+        assert_eq!(clocks[0].texts, vec!["1 Tue".to_string(), "12:12".to_string()]);
+        assert_eq!(clocks[0].slot, Some(StatusSlot::Calendar));
+    }
+
+    #[test]
+    fn stats_build_device_segments_without_battery_fields() {
+        let mut s = clock_stats();
+        s.cpu_percent = Some(10.0);
+        s.mem_percent = Some(40.0);
+        let list = items(&s, &default_opts(), Net::Off);
+        let kinds: Vec<_> = list.iter().map(|it| it.icon).collect();
+        assert_eq!(kinds, vec![IconKind::Wifi, IconKind::Apps, IconKind::Search, IconKind::Cc, IconKind::Clock]);
+        assert!(!list.iter().any(|it| it.icon == IconKind::Battery));
+        let res = resource_items(&s);
+        let rk: Vec<_> = res.iter().map(|it| it.icon).collect();
+        assert_eq!(rk, vec![IconKind::Cpu, IconKind::Memory]);
+    }
+
+    #[test]
+    fn status_slots_cover_all_menu_bar_actions() {
+        let mut s = clock_stats();
+        s.battery = Some(BatteryStatus { percent: 80, plugged_in: false, charging: false });
+        let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
+        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(kinds, vec![
+            StatusSlot::Tray, StatusSlot::Battery, StatusSlot::Wifi, StatusSlot::Apps,
+            StatusSlot::Search, StatusSlot::ControlCenter, StatusSlot::Calendar,
+        ]);
+        for (_, x, w) in &slots {
+            assert!(*x >= 0.0 && *x + *w <= status_width(&s, &opts, Net::Off, 1.0) + 0.01);
+        }
+    }
+
+    #[test]
+    fn side_inset_clears_the_semicircular_caps() {
+        let r = CAPSULE_HEIGHT / 2.0;
+        let dy = ICON_SIZE / 2.0;
+        let cap_x = r - (r * r - dy * dy).sqrt();
+        assert!(SIDE_PAD >= 16.0);
+        assert!(SIDE_PAD > cap_x + 8.0);
+    }
+
+    /// Render the status capsule to target/capsule_status.png (cargo test capsule_snapshot -- --ignored).
+    #[test]
+    #[ignore]
+    fn capsule_snapshot() {
+        let dpi = 1.5;
+        let s = SystemStats {
+            cpu_percent: Some(39.0),
+            mem_percent: Some(85.0),
+            mem_used_gb: Some(27.0),
+            mem_total_gb: Some(31.8),
+            battery: Some(BatteryStatus { percent: 84, plugged_in: false, charging: false }),
+            clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
+        };
+        let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
+        let rw = resource_width(&s, dpi);
+        let w = status_width(&s, &opts, Net::Wifi(3), dpi);
+        let pad = 12.0;
+        let total = rw + CAPSULE_GAP + w;
+        let (pw, ph) = (((total + pad * 2.0) * dpi).round() as u32, ((CAPSULE_HEIGHT + pad * 2.0) * dpi).round() as u32);
+        let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
+        pm.fill(Color::from_rgba8(96, 86, 72, 255));
+        let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(pad as f32, pad as f32);
+        draw_resource_capsule(&mut pm.as_mut(), base, 0.0, 0.0, CAPSULE_HEIGHT as f32, &s, dpi);
+        draw_status_capsule(&mut pm.as_mut(), base, (rw + CAPSULE_GAP) as f32, 0.0, CAPSULE_HEIGHT as f32, &s, &opts, Net::Wifi(3), dpi, Some(StatusSlot::Battery));
+        assert!(gfx::save_png("target/capsule_status.png", pw, ph, pm.data()));
+    }
+}
