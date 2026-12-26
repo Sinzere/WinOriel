@@ -4,7 +4,7 @@
 
 ## 1. 项目定位与入口
 
-- **单一 binary crate**：`Cargo.toml` 包名 `winoriel`、版本 `0.8.5`、Rust 2021；入口只有 `src/main.rs`，无 `lib.rs`（`Cargo.toml:1-7`，`src/main.rs:1-55`）。
+- **单一 binary crate**：`Cargo.toml` 包名 `winoriel`、版本 `0.0.1`、Rust 2021；入口只有 `src/main.rs`，无 `lib.rs`（`Cargo.toml:1-7`，`src/main.rs:1-55`）。
 - **GUI 子系统**：`#![windows_subsystem = "windows"]`，无控制台；panic 日志写到配置目录 `panic.log`（`src/main.rs:5,906-913`）。
 - **平台硬约束**：Windows 11 x64；发布用 GNU target，避免依赖 MSVC runtime（`README.md:61-115`，`.github/workflows/release.yml:28-33`）。
 - **直接依赖**：

@@ -176,4 +176,4 @@
 | 配置保存保护 Widgets | `Config::save` 从磁盘保留 4 个 widget key，避免旧副本覆盖新布局；`save_key` 只改一个键 | `src/config.rs:615-632,652-661`；`src/widget_cfg.rs:243-244` |
 | Unknown keys | 未知顶层键保存在 `extra` 并写回 | `src/config.rs:119-120,519,550-552` |
 | 测试目录隔离 | `cfg!(test)` 使用 `winoriel-test-<pid>`，避免测试触发 `from_value` 的 `save()` 覆盖真实配置 | `src/config.rs:229-235` |
-| MacDock → WinOriel 更名 | CHANGELOG 记录应用名/配置目录改为 WinOriel；当前 `config::dir()` 只读写 `%APPDATA%\WinOriel`，源码未见旧 MacDock 目录自动迁移 | `CHANGELOG.md:36-40`；`src/config.rs:229-241` |
+| 配置目录 | `config::dir()` 读写 `%APPDATA%\WinOriel`（测试进程使用独立临时目录 `winoriel-test-<pid>`） | `src/config.rs` |

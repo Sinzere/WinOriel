@@ -11,8 +11,8 @@ use std::{env, fs, path::PathBuf};
 
 const PRODUCT: &str = "WinOriel";
 const DESCRIPTION: &str = "WinOriel";
-const COMPANY: &str = "Jayson Christopher Lim";
-const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
+const COMPANY: &str = "Sinzere";
+const COPYRIGHT: &str = "Copyright (c) 2026 Sinzere";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -91,7 +91,7 @@ fn version_info(version: &str) -> Vec<u8> {
             string("OriginalFilename", "winoriel.exe"),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
-            string("Comments", "https://github.com/Sinzere/WinOriel (based on MacDock by Jayson Christopher Lim)"),
+            string("Comments", "https://github.com/Sinzere/WinOriel"),
         ],
     );
     let strings = node("StringFileInfo", &[], 0, true, &[table]);

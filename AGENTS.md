@@ -1,6 +1,6 @@
 # AGENTS.md
 
-WinOriel 0.8.2 is a macOS-style dock and menu bar for Windows 11, written in Rust on plain Win32. One binary, no runtime. It hides the Windows taskbar while it runs.
+WinOriel is a Windows 11 capsule taskbar and dock written in Rust on plain Win32. One binary, no runtime. It hides the Windows taskbar while it runs.
 
 This checkout is Ubuntu on WSL2. WSL compiles the exe. The process runs on the Windows desktop.
 
