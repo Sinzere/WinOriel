@@ -9,8 +9,8 @@ Each release on GitHub uses its section from this file as its notes.
 ### Added
 - Settings → Dock → "Dock style" (`DockStyle` in config.json, `"capsule"` by default): switches between the new capsule
   taskbar (an app icon capsule plus a system status capsule) and the classic dock (`"classic"`). Applies without a restart.
-- In capsule mode the top menu bar is hidden; its status items (tray chevron, AI usage, battery, network, Apps, Search,
-  Control Center and clock) sit in the capsule on the right of the bottom taskbar and open the same flyouts, upward.
+- In capsule mode the top menu bar is hidden; its status items (tray chevron, IME mode and layout, AI usage, battery,
+  network, Apps, Search, settings gear and clock) sit in the right-hand status capsule and open self-drawn flyouts upward.
 - The nine-grid Apps icon is no longer shown in the capsule app icon bar; the Launchpad/Apps button stays in
   the right-hand device status capsule.
 - Capsule mode mirrors the apps pinned to the original Windows taskbar (`User Pinned\TaskBar\*.lnk`) on every
@@ -29,11 +29,22 @@ Each release on GitHub uses its section from this file as its notes.
   stays still in the height and only the centered pair shifts as the app capsule widens.
 - Windows-style icons and controls: a Windows 11 Start button (four blue squares) sits at the left of the capsule app
   icons and opens the Windows Start panel when clicked; the status capsule uses the Windows battery outline, three-arc
-  Wi-Fi symbol, slider quick-settings icon and plain clock text, and the Settings / Edit Widgets panels use Windows
-  caption buttons (minimize, maximize, close) instead of macOS traffic lights. The macOS nine-square coloured Apps
-  icon stays as it is.
+  Wi-Fi symbol and plain clock text, and the Settings / Edit Widgets panels use Windows caption buttons (minimize,
+  maximize, close) instead of macOS traffic lights. The macOS nine-square coloured Apps icon stays as it is.
+- Windows 11–styled self-drawn flyouts for the capsule taskbar (`src/fly_win.rs`, plus `win_style` variants of tray and
+  keyboard layout flyouts): Quick Settings (toggle tiles, brightness and volume sliders, battery and Windows Settings
+  footer), Notification Center (toast notification cards above a month calendar), a compact tray overflow grid with
+  hover-name tooltips, and an input switcher that highlights the exact active profile.
 
 ### Changed
+- Capsule taskbar is slimmer (38 DIP capsules with 22 DIP app icons) and eases capsule widths and inner item positions
+  smoothly when metric or clock text lengths change; drawing, hover, hit-testing and flyout anchors all read the same
+  displayed positions. System status flyouts in capsule mode are self-drawn rather than invoking native shell windows,
+  so they open instantly at the slot without touching Explorer's taskbar while the taskbar is hidden. Classic mode keeps
+  its original menu bar and flyouts.
+- The capsule Control Center slider slot is now a Settings gear that opens WinOriel's Settings window and closes it on
+  a second click. The Chinese/English IME toggle stays mounted at a fixed width and shows a small cross when conversion
+  mode is unavailable instead of removing the slot and shifting neighbouring icons.
 - Renamed the project from MacDock to WinOriel. The executable is now `winoriel.exe`, configuration lives under
   `%APPDATA%\WinOriel`, and user-facing text uses the WinOriel name.
 - WinOriel is based on MacDock by Jayson Christopher Lim (@GodrezJr2). The original copyright notice and MIT

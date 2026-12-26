@@ -127,6 +127,7 @@ Paint is software (`tiny-skia`) into layered windows, plus one shared Direct3D 1
 | Alt+Tab, Alt+`, Win key | `src/switcher.rs`, `src/winkey.rs` |
 | Window fan and live preview row | `src/fan.rs`, `src/picker.rs` |
 | Capsule taskbar style and resource/status capsules | `src/capsule.rs`, `src/system_stats.rs`, `src/dock.rs` |
+| Capsule self-drawn Windows 11–styled flyouts | `src/fly_win.rs` (`WinQuickSettings`, `WinNotificationCenter`), `new_win()` on `src/fly_tray.rs` and `src/fly_layout.rs` |
 | Apps window, Launchpad, Spotlight | `src/apps.rs`, `src/launchpad.rs`, `src/spotlight.rs` |
 | Desktop widgets | `src/widgets.rs`, `src/widget_cfg.rs`, `src/widget_data.rs` |
 | Power, radios, volume, Bluetooth batteries | `src/power.rs`, `src/sysctl.rs`, `src/wireless.rs` |

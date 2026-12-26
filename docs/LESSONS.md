@@ -73,6 +73,12 @@
 - 默认 `DockStyle` 改为 `capsule` 后，所有只在经典 Dock 成立的逻辑都需要明确分支。
 - 改动一个全局设置时，要把 `capsule` 和 `classic` 两种模式都过一遍。
 
+### 11. 原生面板追窗口与胶囊长度抖动（胶囊模式自绘替代原生面板的经验）
+- **系统原生弹窗在隐藏任务栏下不可靠**：`Shell_TrayWnd` 被 `SW_HIDE` 后 UIA 子树为空（0 个按钮）；对自动隐藏任务栏调用 `SetWindowPos` 移到屏幕外会被 Explorer 在调用内部直接拒绝并重新隐藏；`ms-actioncenter:` 没有标准 `shell\open\command` 协议处理器。原生窗口靠 UIA/协议打开后再用 `SetWindowPos` 追赶定位，会同时带来启动延迟和落点跳动。最终方案是胶囊模式走 WinOriel 自绘面板（`Flyout::open_above` 一次按槽位锚点定位），经典模式保留原自绘。
+- **内容长度变化必须同时动画“外框与内部槽位”并统一命中源**：CPU 百分比、时钟数字等文本宽度变化时，若只缓动胶囊外宽而内部槽位瞬移，或绘制用一套坐标、点击命中用目标布局，都会出现点错位。正确做法：缓动外宽/位置以及每个 item 的局部 `(x, w)`（`step_status_boxes` / `step_xy_boxes`），绘制、悬停高亮、点击命中（`slot_at_in_boxes`）和飞窗锚点（`slot_right_in_boxes`）全部读同一份当前帧动画坐标；动画中不收敛时 `awake` 保持 `true`，收敛后休眠；新动画值必须进 `frame_key` 且保持 `backdrop_gen` 为最后一项。
+- **临时禁用状态项不要直接删槽位**：打开系统面板导致 IME conversion mode 暂不可读（`input_method.mode == None`）时，直接删 `ImeMode` item 会缩短胶囊并左移后面的图标。保持槽位常驻，用基准字符宽度锁定槽宽并画叉占位。
+- **同语言多个输入法不能只用 `langid` 判断选中项**：微信输入法和微软拼音的 `langid` 都是 `0x0804`，按 `langid` 找第一个永远误选第一个。TSF 输入法（`ProfileData.hkl == 0`）要按 `description` 匹配，纯键盘布局按 HKL 匹配。
+
 ## 改动前检查清单
 
 1. 列出本次会影响的共享结构：`Item`、`Dock` 字段、`Config`、布局、预览线程、Flyout。

@@ -86,9 +86,17 @@ flowchart LR
 - **共享/风险**：`config::festive()` / 季节设置影响倒计时显示；无 worker；低风险。
 - **测试**：1 test `christmas_countdown`（206）。
 
+## `src/fly_win.rs`（胶囊模式 Windows 11 风格自绘面板）
+
+- **职责**：胶囊模式下替代原生系统窗口的自绘面板，全部在 `Flyout` 窗口内用立即模式 `Ui` 绘制并注册 `Spot` 命中，按槽位 `open_above` 一次定位，不做 UIA、不调用 `Shell_TrayWnd`：
+  - `WinQuickSettings`：Wi-Fi / 电池 / 控制中心三个槽位统一打开的仿 Win11 快捷设置（Wi-Fi 磁贴主体开关 Wi-Fi、右侧箭头走 `Cmd::OpenWifi` 打开真实 Wi-Fi 列表；蓝牙、深色模式、电源模式开关；显示设置/Windows 设置/电池设置走 `ms-settings:`；亮度与音量细轨道滑块使用合并任务 `push_job` 在后台写值；阻塞型 WinRT/WMI 状态读取由 `refresh()` 在后台线程执行并通过 `WM_FLY_DATA` 通知重绘）。
+  - `WinNotificationCenter`：时钟槽打开的仿 Win11 通知中心——上方是系统 toast 卡片列表（`badges::toast_notes` 从 `wpndatabase.db` 的 `Payload` XML 解析标题/正文，图标与友好名在 STA 后台线程解析，点击卡片 `Cmd::Launch` 对应应用或 `shell:AppsFolder\<AUMID>`），下方是月历（`fly_cal` 的 `today`/`days_in`/`weekday` 算法、今天蓝圈、翻月/回今天、`ms-settings:dateandtime` 齿轮）。
+- **外观契约**：覆写 `Content::panel_radius()`（8 DIP）与 `Content::panel_fill()`，两者默认实现（16 DIP 与 `PANEL_FILL`）保持经典面板外观不变；文案走 `i18n::t`。
+- **路由**：`main.rs` `toggle_flyout_at` 仅在 `dock_style == "capsule"` 时将 `Wifi|Battery|ControlCenter` 映射为同一 `Extra::ControlCenter`（因此同面板再点即关），并映射 `Tray`/`KeyboardLayout`/`Calendar` 到 `TrayFly::new_win()`、`KeyboardLayoutFly::new_win()`、`WinNotificationCenter::new()`；`Cmd::OpenWifi` 在胶囊模式直接打开 `WifiFly` 避免映射回快捷设置循环。
+
 ## `src/fly_tray.rs`
 
-- **职责**：`^` 托盘图标网格；打开时启动托盘宿主，关闭时停止（`src/fly_tray.rs:1-2`）。
+- **职责**：`^` 托盘图标网格；打开时启动托盘宿主，关闭时停止（`src/fly_tray.rs:1-2`）。`new()` 为经典带标题网格；`new_win()`（`win_style: true`）为胶囊模式的紧凑无标题网格：悬停时在图标上方绘制自绘名字气泡（不注册 `ui.hit`，点击穿透到下方图标；`win_style` 下跳过向应用转发 `NIN_POPUPOPEN`/`NIN_POPUPCLOSE` 以避免叠加原生气泡，仍发送 `WM_MOUSEMOVE`）。
 - **关键符号/行号**：`TrayFly` 22、`impl Content` 45。
 - **直接依赖**：`flyout`（1）、`i18n`（4）、`tray`（1）。
 - **被依赖**：`main.rs` `Extra::Tray` 构造（`src/main.rs:298`）。
@@ -104,9 +112,9 @@ flowchart LR
 - **共享/风险**：高度依赖 `ai_usage` 采样状态；AI 用量启动/暂停由 `main.rs`（`reconcile_menubar` 324-346、`on_settings` 504-515）控制；数据只读本地日志。
 - **测试**：2 ignored snapshot/snap-shape（360,372）。
 
-## `src/fly_layout.rs`（当前未提交新文件）
+## `src/fly_layout.rs`
 
-- **职责**：键盘布局/输入法选择飞窗（胶囊右侧输入法按钮打开的 `Extra::KeyboardLayout`）；用 TSF `ITfInputProcessorProfileMgr` 枚举当前用户语言下启用 profile，点击激活 profile 并关闭，底部提供“更多键盘设置”跳转（`src/fly_layout.rs:1-3,84-157,183-237`）。
+- **职责**：键盘布局/输入法选择飞窗（胶囊右侧输入法按钮打开的 `Extra::KeyboardLayout`）；用 TSF `ITfInputProcessorProfileMgr` 枚举当前用户语言下启用 profile，点击激活 profile 并关闭，底部提供语言设置跳转。`new()` 为经典样式，`new_win()`（`win_style: true`）为胶囊模式的紧凑 Win11 列表样式（当前项高亮+对勾、左侧徽标框、底部“语言设置”）；当前选中索引 `cur_idx` 在创建时由 `match_active_index` 计算：TSF 输入法（`active_profile_signature()` 返回 `hkl == 0`）按 `description`+`langid` 精确匹配以区分同为 `0x0804` 的微信输入法与微软拼音，纯键盘布局按 HKL 匹配。
 - **关键符号/行号**：`LayoutProfile` 23-33；`locale_display_name` 35；`layout_detail` 45；`profile_badge` 56（微信/拼/五笔/首字符徽标）；`keeps_profile` 78（flag bit 0x2 启用）；`enumerate_profiles` 84-139；`activate_profile` 141-157；`KeyboardLayoutFly` 159；`pick_with` 173；`impl Content` 183；`draw` 192；`click` 229；测试 240-289。
 - **直接依赖**：`flyout`（1）、`i18n`（4）、`system_stats`（2，`input_layout_label`）；`Cargo.toml:38-39` 启用 `Win32_UI_Input_Ime` + `Win32_UI_TextServices`。
 - **被依赖**：`main.rs:26` `mod fly_layout`；`main.rs:307` `Extra::KeyboardLayout => Box::new(KeyboardLayoutFly::new())`。

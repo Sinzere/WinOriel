@@ -8,11 +8,19 @@ WinOriel is written from scratch in Rust on plain Win32. It replaces the Windows
 
 ### Two dock styles
 
-- **Capsule taskbar** (default, `DockStyle: "capsule"`): three floating glass capsules along the bottom of the screen:
+- **Capsule taskbar** (default, `DockStyle: "capsule"`): three compact floating capsules (38 DIP tall, 22 DIP icons) along the bottom of the screen:
   - an app icon capsule with a Windows 11 Start button, hover magnification and live window previews;
   - a resource capsule showing CPU and memory usage;
-  - a device status capsule with the tray chevron, AI usage, battery, Wi-Fi, Apps, Search, Control Center and clock.
-  The top menu bar is hidden in this mode, and the status flyouts open upward from the capsule. On startup, capsule mode mirrors the apps pinned to the original Windows taskbar; WinOriel-only pins are kept and duplicates are merged.
+  - a device status capsule with the tray chevron `^`, IME Chinese/English toggle, keyboard layout/IME icon, optional AI usage, battery, Wi-Fi, Apps, Search, a Settings gear and the clock.
+
+  The top menu bar is hidden in this mode, and status flyouts open upward from the clicked slot. On startup, capsule mode mirrors the apps pinned to the original Windows taskbar; WinOriel-only pins are kept and duplicates are merged. When metrics or the clock change text length, capsule widths and item positions ease smoothly to their new values and hit-testing follows the displayed positions, so clicks do not land on a neighbouring icon.
+
+  **Capsule status flyouts are self-drawn, styled after Windows 11's native panels** (they never call UI Automation or reposition Explorer's taskbar, so they stay instant even while the native taskbar is hidden):
+  - Wi-Fi and battery slots open a self-drawn **Quick Settings** card: Wi-Fi (with a chevron to the real Wi-Fi network list), Bluetooth, Dark Mode, Power Mode and Display Settings tiles, brightness and volume sliders, plus battery and Windows Settings footer buttons. Wi-Fi, battery and Windows Settings tiles open their matching `ms-settings:` pages. Clicking the same slot again closes the panel.
+  - The clock slot opens a self-drawn **Notification Center**: system toast notification cards with app icon, text and time on top, and a month calendar with today highlight and date/time settings below.
+  - The `^` tray chevron opens a compact tray icon grid with hover-name tooltips; clicking icons forwards left/right clicks to the owning app.
+  - The keyboard layout/IME icon opens a compact input switcher listing enabled profiles with the exact active profile highlighted and a Language Settings shortcut. The Chinese/English mode button switches directly without opening a panel, and shows a small cross instead of disappearing when conversion mode is temporarily unavailable (for example while a system panel owns foreground).
+  - The **gear button** opens WinOriel's own Settings window, and clicking it again closes Settings.
 - **Classic dock** (`DockStyle: "classic"`): a macOS-style dock that can sit at the bottom, left or right edge of the screen:
   - pointer-following magnification, genie minimize and restore, launch and attention bounce;
   - running dots, hover labels and red unread badges;
@@ -23,6 +31,8 @@ WinOriel is written from scratch in Rust on plain Win32. It replaces the Windows
   - live Liquid Glass that shows the windows behind the plate, with optional tint colors.
 
 ### Menu bar and system flyouts
+
+Used in classic dock mode (capsule taskbar mode hides the top menu bar and uses the self-drawn panels above):
 
 - App menus for the window in front (**File / Edit / View / Window / Help**) that send real shortcuts to that app.
 - System menu with dock visibility, quit, settings and update checks.
@@ -121,7 +131,7 @@ WinOriel hides the Windows taskbar while it runs and restores it when you quit.
 - **Quit:** use WinOriel's system menu or Settings.
 - **If it was killed** and the taskbar is still hidden: `winoriel.exe --restore`
 - **Open Settings directly:** `winoriel.exe --settings`
-- **Start with Windows:** turn on **Open WinOriel at Login** in Settings.
+- **Start with Windows:** turn on **Open WinOriel at Login** in Settings. The login entry points at the running exe path, so copy `winoriel.exe` to a stable folder such as `%LOCALAPPDATA%\Programs\WinOriel` first and run it from there.
 - **Uninstall:** quit WinOriel (the taskbar comes back), turn off **Open WinOriel at Login** first if enabled, then delete `winoriel.exe` and the `%APPDATA%\WinOriel` folder. It installs no services, drivers or registry keys beyond the optional login entry.
 
 ## Configure
