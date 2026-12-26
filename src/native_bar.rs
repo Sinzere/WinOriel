@@ -6,6 +6,7 @@
 //! UI Automation on Explorer's taskbar buttons. Panels are opened with strict mutual exclusion and per-slot
 //! toggle handled by one background worker (no WinOriel look-alike flyout fallback, never blocking the UI thread).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,6 @@ struct Request {
 #[derive(Default)]
 struct WorkerState {
     nc_hwnd: isize,
-    input_hwnd: isize,
 }
 
 /// Non-blocking entry point for the UI thread. All UIA, protocol activation and sleep waits run on one serial
@@ -135,7 +135,7 @@ fn run_once(req: Request, state: &mut WorkerState) -> bool {
         }
         NativeTarget::InputSwitch => {
             close_all_native_popups(state);
-            open_input_switch_via_uia(&req, state)
+            open_input_switch_via_uia(&req)
         }
         NativeTarget::QuickSettings => {
             close_all_native_popups(state);
@@ -165,28 +165,36 @@ fn launch_uri(uri: &str) -> bool {
     }
 }
 
-fn open_input_switch_via_uia(req: &Request, state: &mut WorkerState) -> bool {
+fn open_input_switch_via_uia(req: &Request) -> bool {
     let automation: IUIAutomation = match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
         Ok(a) => a,
         Err(_) => return false,
     };
-    let invoked = crate::taskbar::with_taskbar_for_uia(|bar| invoke_target(&automation, bar, NativeTarget::InputSwitch)).unwrap_or(false);
+    // UIA Invoke is synchronous: Explorer creates, places and shows the switcher before Invoke returns. Run a
+    // concurrent pinner on a scoped thread that starts before Invoke so SetWindowPos lands on the HWND as soon
+    // as CreateWindow runs (without SWP_SHOWWINDOW so hidden leftover handles are never shown), then keep
+    // pinning briefly after Invoke returns to outlast Explorer's initial placement and entrance animation.
+    let active = AtomicBool::new(true);
+    let invoked = std::thread::scope(|s| {
+        s.spawn(|| {
+            while active.load(Ordering::Relaxed) {
+                if let Some(h) = input_switch_hwnd_raw() {
+                    place_popup_card(h, req);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let r = crate::taskbar::with_taskbar_for_uia(|bar| invoke_target(&automation, bar, NativeTarget::InputSwitch)).unwrap_or(false);
+        std::thread::sleep(Duration::from_millis(220));
+        active.store(false, Ordering::Relaxed);
+        r
+    });
     if !invoked {
+        log("input switch UIA Invoke failed");
         return false;
     }
-    // Once Invoke returned the taskbar is restored; find the input switcher card and anchor it to the slot.
-    let deadline = Instant::now() + Duration::from_millis(900);
-    loop {
-        if let Some(h) = find_visible_input_switcher() {
-            place_popup_card(h, req);
-            state.input_hwnd = h.0 as isize;
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return true; // Invoke succeeded; leave position to Explorer if its window was not seen
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    log(&format!("pinned InputSwitch at ({}, {})", req.right_px, req.top_px));
+    true
 }
 
 fn open_tray_overflow(req: &Request) -> bool {
@@ -281,11 +289,22 @@ fn place_host_or_card(hwnd: HWND, req: &Request, full_height_host: bool) {
 
 fn place_popup_card(hwnd: HWND, req: &Request) {
     if let Some((w, h)) = window_wh(hwnd) {
+        if w < 20 || h < 20 {
+            return; // degenerate rect right at creation; the re-assert loop catches it once sized
+        }
         let (x, y) = panel_position(w, h, req.right_px, req.top_px, req.dpi, monitor_area(req.right_px, req.top_px));
         unsafe {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+}
+
+fn input_switch_hwnd_raw() -> Option<HWND> {
+    unsafe { FindWindowW(w!("Shell_InputSwitchTopLevelWindow"), None).ok() }
+}
+
+fn input_switch_hwnd() -> Option<HWND> {
+    input_switch_hwnd_raw().filter(|h| unsafe { IsWindowVisible(*h).as_bool() })
 }
 
 fn cc_open_hwnd() -> Option<HWND> {
@@ -312,14 +331,7 @@ fn is_target_open(target: NativeTarget, state: &WorkerState) -> bool {
                 false
             }
         }
-        NativeTarget::InputSwitch => {
-            if state.input_hwnd != 0 {
-                let h = HWND(state.input_hwnd as *mut core::ffi::c_void);
-                unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() }
-            } else {
-                false
-            }
-        }
+        NativeTarget::InputSwitch => input_switch_hwnd().is_some(),
     }
 }
 
@@ -336,11 +348,8 @@ fn close_all_native_popups(state: &mut WorkerState) {
                 let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        if state.input_hwnd != 0 {
-            let h = HWND(state.input_hwnd as *mut core::ffi::c_void);
-            if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() {
-                let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+        if let Some(h) = input_switch_hwnd() {
+            let _ = ShowWindow(h, SW_HIDE);
         }
         if let Some((_bar, pid)) = crate::taskbar::explorer_taskbar() {
             if let Some(ov) = overflow_window(pid) {
@@ -394,26 +403,7 @@ fn find_notification_center_hwnd(known: isize) -> Option<HWND> {
     None
 }
 
-fn find_visible_input_switcher() -> Option<HWND> {
-    for x in (1750..=2530).step_by(75) {
-        for y in (600..=1420).step_by(90) {
-            let h = unsafe { WindowFromPoint(POINT { x, y }) };
-            if h.0.is_null() { continue; }
-            let cls = class_of(h);
-            if cls == "Progman" || cls == "Shell_TrayWnd" || cls == "ControlCenterWindow" { continue; }
-            let mut pid = 0u32;
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, Some(&mut pid)) };
-            if pid == std::process::id() { continue; }
-            let pn = process_name_of(pid);
-            if (pn == "TextInputHost" || cls == "InputSwitchTopLevelWindow")
-                && window_wh(h).map(|(w, ht)| w >= 200 && (180..1200).contains(&ht)).unwrap_or(false)
-            {
-                return Some(h);
-            }
-        }
-    }
-    None
-}
+
 
 fn process_name_of(pid: u32) -> String {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
