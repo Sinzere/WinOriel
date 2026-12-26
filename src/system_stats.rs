@@ -1,7 +1,12 @@
 //! Live system status sampled for the capsule taskbar (CPU, memory, battery, clock and input method).
 
+use std::cell::RefCell;
+
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SISO639LANGNAME2};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::Memory::IsBadStringPtrW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -29,6 +34,13 @@ pub struct ClockInfo {
     pub month: u32,
 }
 
+/// Branding icon registered by a third-party text service (IconFile + IconIndex).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputIcon {
+    pub file: String,
+    pub index: i32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputMethod {
     /// Left button: 中/英 (or the IME's native glyph); None when the layout has no mode toggle.
@@ -37,6 +49,8 @@ pub struct InputMethod {
     pub layout: String,
     pub lang: u32,
     pub conversion: Option<u32>,
+    /// Third-party IME branding icon; None for Windows built-in IMEs and plain keyboard layouts.
+    pub icon: Option<InputIcon>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,6 +96,7 @@ impl SystemStats {
 
 pub struct Sampler {
     cpu_prev: Option<(u64, u64)>,
+    last_input: InputMethod,
 }
 
 impl Default for Sampler {
@@ -181,19 +196,171 @@ pub fn input_layout_label(lang: u16, conversion: Option<u32>) -> String {
     }
 }
 
+/// Windows' own input switcher (`InputSwitch.dll`) knows the active TSF profile for the foreground
+/// window, including third-party IMEs that share the same HKL as Microsoft Pinyin. Its
+/// `GetCurrentProfile` returns the profile's localized name and branding icon file.
+mod input_switch {
+    #![allow(non_snake_case)]
+    use windows::core::{GUID, HRESULT};
+    use windows::Win32::Foundation::{POINT, RECT};
+
+    pub const CLSID_INPUT_SWITCH_CONTROL: GUID = GUID::from_u128(0xb9bc2a50_43c3_41aa_a086_5db14e184bae);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ProfileData {
+        pub hkl: usize,
+        pub short_name: *const u16,
+        pub language_name: *const u16,
+        pub layout_name: *const u16,
+        pub description: *const u16,
+        pub flags: u64,
+        pub pad48: usize,
+        pub field56: u64,
+        pub language_tag: *const u16,
+        pub font_name: *const u16,
+        pub field80: u64,
+        pub pad88: usize,
+        pub icon_file: *const u16,
+        pub icon_index: u32,
+        pub pad108: u32,
+        pub pad112: [usize; 8],
+    }
+
+    impl Default for ProfileData {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
+    #[windows::core::interface("b9bc2a50-43c3-41aa-a082-5db14e184bae")]
+    pub unsafe trait IInputSwitchControl: windows::core::IUnknown {
+        fn Init(&self, client_type: i32) -> HRESULT;
+        fn SetCallback(&self, cb: *mut core::ffi::c_void) -> HRESULT;
+        fn ShowInputSwitch(&self, rect: *const RECT) -> HRESULT;
+        fn GetProfileCount(&self, count: *mut u32, ime_present: *mut i32) -> HRESULT;
+        fn GetCurrentProfile(&self, data: *mut ProfileData) -> HRESULT;
+        fn RegisterHotkeys(&self) -> HRESULT;
+        fn ClickImeModeItem(&self, kind: i32, point: POINT, rect: *const RECT) -> HRESULT;
+        fn ForceHide(&self) -> HRESULT;
+        fn ShowTouchKeyboardInputSwitch(&self, rect: *const RECT, align: i32, a3: i32, a4: u32, a5: i32) -> HRESULT;
+        fn GetContextFlags(&self, flags: *mut u32) -> HRESULT;
+        fn SetContextOverrideMode(&self, mode: i32) -> HRESULT;
+        fn GetCurrentImeModeItem(&self, data: *mut core::ffi::c_void) -> HRESULT;
+        fn ActivateInputProfile(&self, profile: *const u16) -> HRESULT;
+        fn SetUserSid(&self, sid: *const u16) -> HRESULT;
+    }
+
+    pub fn create() -> Option<IInputSwitchControl> {
+        let control: IInputSwitchControl =
+            unsafe { windows::Win32::System::Com::CoCreateInstance(&CLSID_INPUT_SWITCH_CONTROL, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) }.ok()?;
+        if unsafe { control.Init(0) }.is_err() {
+            return None;
+        }
+        Some(control)
+    }
+
+    pub fn current_profile(control: &IInputSwitchControl) -> Option<ProfileData> {
+        let mut data = ProfileData::default();
+        if unsafe { control.GetCurrentProfile(&mut data) }.is_err() {
+            return None;
+        }
+        Some(data)
+    }
+}
+
+use input_switch::IInputSwitchControl;
+
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static INPUT_SWITCH: RefCell<Option<IInputSwitchControl>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn expand_env(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let w = wide(s);
+    let mut buf = [0u16; 512];
+    let n = unsafe { ExpandEnvironmentStringsW(PCWSTR(w.as_ptr()), Some(&mut buf)) };
+    if n == 0 || n as usize > buf.len() {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize - 1).min(buf.len())])
+}
+
+unsafe fn read_wide(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() || IsBadStringPtrW(PCWSTR(ptr), 512).as_bool() {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < 512 && *ptr.add(n) != 0 {
+        n += 1;
+    }
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n)))
+}
+
+fn is_builtin_icon_path(path: &str) -> bool {
+    let p = path.replace('/', "\\").to_ascii_lowercase();
+    p.contains("\\inputmethod\\shared\\resourcedll.dll") || p.contains("\\system32\\ime\\") || p.contains("\\windows\\ime\\")
+}
+
+struct ActiveProfile {
+    description: String,
+    icon: Option<InputIcon>,
+    builtin: bool,
+    is_ime: bool,
+}
+
+fn active_input_profile() -> Option<ActiveProfile> {
+    INPUT_SWITCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = input_switch::create();
+        }
+        let control = slot.as_ref()?;
+        let data = input_switch::current_profile(control)?;
+        let description = unsafe { read_wide(data.description) }.unwrap_or_default();
+        let icon_file = expand_env(&unsafe { read_wide(data.icon_file) }.unwrap_or_default());
+        let is_ime = data.hkl == 0;
+        let builtin = is_builtin_icon_path(&icon_file);
+        let _ = data.field56;
+        let icon = if is_ime && !builtin && !icon_file.is_empty() {
+            Some(InputIcon { file: icon_file, index: data.icon_index as i32 })
+        } else {
+            None
+        };
+        Some(ActiveProfile { description, icon, builtin, is_ime })
+    })
+}
+
 pub fn input_method_from(lang: u16, conversion: Option<u32>) -> InputMethod {
     InputMethod {
         mode: input_mode_label(lang, conversion),
         layout: input_layout_label(lang, conversion),
         lang: lang as u32,
         conversion,
+        icon: None,
     }
 }
 
 /// The foreground thread's active input locale and (for an IME) its conversion mode.
 pub fn current_input_method() -> InputMethod {
     let Some((lang, conversion)) = foreground_input() else { return InputMethod::default() };
-    input_method_from(lang, conversion)
+    let mut method = input_method_from(lang, conversion);
+    if let Some(profile) = active_input_profile() {
+        if profile.is_ime && !profile.builtin {
+            if let Some(c) = profile.description.chars().next() {
+                method.layout = c.to_string();
+            }
+            method.icon = profile.icon;
+        }
+    }
+    method
 }
 
 fn foreground_input() -> Option<(u16, Option<u32>)> {
@@ -262,7 +429,7 @@ pub fn toggle_ime_mode() -> bool {
 
 impl Sampler {
     pub fn new() -> Self {
-        Self { cpu_prev: None }
+        Self { cpu_prev: None, last_input: InputMethod::default() }
     }
 
     pub fn sample(&mut self) -> SystemStats {
@@ -279,6 +446,13 @@ impl Sampler {
             self.cpu_prev = Some((i, t));
         }
         let (mem_percent, mem_used_gb, mem_total_gb) = memory();
+        let input_method = current_input_method();
+        let input_method = if input_method.layout.is_empty() && input_method.mode.is_none() && input_method.icon.is_none() {
+            self.last_input.clone()
+        } else {
+            self.last_input = input_method.clone();
+            input_method
+        };
         SystemStats {
             cpu_percent,
             mem_percent,
@@ -286,7 +460,7 @@ impl Sampler {
             mem_total_gb,
             battery: power(),
             clock: clock(),
-            input_method: current_input_method(),
+            input_method,
         }
     }
 }
@@ -303,7 +477,7 @@ mod tests {
             mem_total_gb: Some(31.8),
             battery: Some(BatteryStatus { percent: 84, plugged_in: false, charging: false }),
             clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
-            input_method: InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1) },
+            input_method: InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1), icon: None },
         }
     }
 
@@ -377,6 +551,24 @@ mod tests {
         assert_eq!(input_mode_label(0x0804, Some(english)).as_deref(), Some("英"));
         assert_eq!(toggle_conversion_mode(english), chinese);
         assert_eq!(input_mode_label(0x0804, Some(toggle_conversion_mode(english))).as_deref(), Some("中"));
+    }
+
+    #[test]
+    fn builtin_ime_icons_keep_text_badges() {
+        assert!(is_builtin_icon_path(r"C:\Windows\System32\InputMethod\Shared\ResourceDll.dll"));
+        assert!(is_builtin_icon_path(r"C:\Windows\system32\ime\imejp\IMJPTIP.DLL"));
+        assert!(!is_builtin_icon_path(r"C:\Windows\system32\wetype_tip.dll"));
+        assert!(!is_builtin_icon_path(""));
+    }
+
+    #[test]
+    fn third_party_icon_changes_input_method_state() {
+        let mut a = input_method_from(0x0804, Some(IME_CMODE_NATIVE.0));
+        let b = a.clone();
+        assert_eq!(a.icon, None);
+        a.icon = Some(InputIcon { file: r"C:\Windows\system32\wetype_tip.dll".into(), index: 0 });
+        assert_ne!(a, b);
+        assert_eq!(a.layout, "拼");
     }
 
     #[test]

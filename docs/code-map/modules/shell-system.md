@@ -72,10 +72,10 @@ flowchart LR
 ## `src/system_stats.rs`（当前活跃改动）
 
 - **职责**：胶囊任务栏实时系统状态采样：CPU（`GetSystemTimes` 差分）、内存（`GlobalMemoryStatusEx`）、电池（`GetSystemPowerStatus`）、本地时钟、前台窗口输入法/键盘布局；文本格式化（`src/system_stats.rs:1-2,53-81`）。
-- **关键符号/行号**：`BatteryStatus` 17、`ClockInfo` 24、`InputMethod` 33-40（mode/layout/lang/conversion）、`SystemStats` 43-51、`Sampler` 83、`sample` 268-289、`input_mode_label` 158-173（中文 中/英、日文 あ/カ/A、韩文 가/A）、`input_layout_label` 176-182（中文 IME `拼` 否则 ISO 语言码）、`input_method_from` 184、`current_input_method` 194、`foreground_input` 199-232（`GetKeyboardLayout`、`ImmIsIME`、`ImmGetDefaultIMEWnd`、`SendMessageTimeoutW(WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 80ms)`）、`toggle_conversion_mode` 234、`toggle_ime_mode` 240-261（`IMC_SETCONVERSIONMODE`）。
-- **直接依赖**：Win32 Globalization/IME/Keyboard/WindowsAndMessaging；被 `capsule.rs`（5）、`dock.rs`（1）、`fly_layout.rs`（2）使用。
-- **共享/风险**：当前工作树未提交改动；`foreground_input` 只读前台窗口线程键盘布局；IME 超时 80ms 防挂；`toggle_ime_mode` 会改变用户输入法状态，实机验证需恢复；`SystemStats` 实现 `PartialEq`，输入法变化必须让 `frame_key` 变化（`src/dock.rs:2986-2990`）。
-- **测试**：8 tests 全非 ignored（294-400）：文本格式化 311、日期 320、百分比 clamp 330、缺省电池/内存 343、默认 sampler 352、IME 标签 358、点击切中英 371、Win+Space/Shift 变化使状态帧失效 383。
+- **关键符号/行号**：`InputIcon` 39（第三方 IME 图标文件 + 索引）、`InputMethod` 45-55（mode/layout/lang/conversion/icon）、`SystemStats` 58-66、`Sampler` 97（含 `last_input` 防止前台切到 shell 弹窗时输入法栏闪空）、`sample` 282-320、`input_mode_label` 158-173（中文 中/英、日文 あ/カ/A、韩文 가/A）、`input_layout_label` 176-182（中文 IME `拼` 否则 ISO 语言码）、`input_switch` 202-267（`IInputSwitchControl::GetCurrentProfile`，读取当前 TSF profile 的本地化名称与 IconFile/IconIndex）、`is_builtin_icon_path` 307、`active_input_profile` 319、`input_method_from` 339、`current_input_method` 352、`foreground_input` 199-232（`GetKeyboardLayout`、`ImmIsIME`、`ImmGetDefaultIMEWnd`、`SendMessageTimeoutW(WM_IME_CONTROL, IMC_GETCONVERSIONMODE, 80ms)`）、`toggle_conversion_mode` 234、`toggle_ime_mode` 240-261（`IMC_SETCONVERSIONMODE`）。
+- **直接依赖**：Win32 Globalization/IME/Keyboard/WindowsAndMessaging/Com/Environment/Memory；被 `capsule.rs`（5）、`dock.rs`（1）、`fly_layout.rs`（2）使用。
+- **共享/风险**：`foreground_input` 只读前台窗口线程键盘布局；IME 超时 80ms 防挂；`toggle_ime_mode` 会改变用户输入法状态，实机验证需恢复；`IInputSwitchControl` 是 Windows 输入切换器 COM 接口，需在 UI 线程 STA 上创建并依赖消息循环刷新；Windows 内置 IME（ResourceDll/ime 路径）保留文字徽标，第三方 IME 使用其注册图标；`SystemStats` 实现 `PartialEq`，输入法变化（含 icon 文件/索引）必须让 `frame_key` 变化（`src/dock.rs:3154-3155`）。
+- **测试**：10 tests 全非 ignored（294-430）：文本格式化 311、日期 320、百分比 clamp 330、缺省电池/内存 343、默认 sampler 352、IME 标签 358、内置图标路径 371、第三方图标状态 380、点击切中英 389、Win+Space/Shift 变化使状态帧失效 401。
 
 ## `src/winkey.rs`
 

@@ -1,14 +1,21 @@
 //! Capsule taskbar geometry and painting: one dark pill for app icons, one for system status
 //! (metrics plus the menu bar's status items).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, Paint, Path, PathBuilder, PixmapMut, PixmapPaint, Stroke,
+    Color, FillRule, FilterQuality, LineCap, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke,
     Transform,
 };
+use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::SHDefExtractIconW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 use crate::gfx::{self, Font};
 use crate::menubar::Net;
-use crate::system_stats::{BatteryStatus, SystemStats};
+use crate::system_stats::{BatteryStatus, InputIcon, SystemStats};
 
 /// Capsule height in DIPs; the corner radius is half of it, so both ends are full semicircles.
 pub const CAPSULE_HEIGHT: f64 = 38.0;
@@ -115,6 +122,7 @@ struct Item {
     texts: Vec<String>,
     battery: Option<BatteryStatus>,
     ai: Option<(Option<f64>, bool)>,
+    ime_icon: Option<InputIcon>,
 }
 
 
@@ -157,10 +165,10 @@ fn battery_label(stats: &SystemStats, opts: &StatusOptions) -> String {
 fn resource_items(stats: &SystemStats) -> Vec<Item> {
     let mut out = Vec::new();
     if let Some(text) = stats.cpu_text() {
-        out.push(Item { icon: IconKind::Cpu, slot: None, texts: vec![text], battery: None, ai: None });
+        out.push(Item { icon: IconKind::Cpu, slot: None, texts: vec![text], battery: None, ai: None, ime_icon: None });
     }
     if let Some(text) = stats.memory_text() {
-        out.push(Item { icon: IconKind::Memory, slot: None, texts: vec![text], battery: None, ai: None });
+        out.push(Item { icon: IconKind::Memory, slot: None, texts: vec![text], battery: None, ai: None, ime_icon: None });
     }
     out
 }
@@ -169,7 +177,7 @@ fn resource_items(stats: &SystemStats) -> Vec<Item> {
 fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
     let mut out = Vec::new();
     if opts.tray {
-        out.push(Item { icon: IconKind::Tray, slot: Some(StatusSlot::Tray), texts: vec!["\u{E70E}".into()], battery: None, ai: None });
+        out.push(Item { icon: IconKind::Tray, slot: Some(StatusSlot::Tray), texts: vec!["\u{E70E}".into()], battery: None, ai: None, ime_icon: None });
     }
     if let Some(mode) = &stats.input_method.mode {
         out.push(Item {
@@ -178,6 +186,7 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
             texts: vec![mode.clone()],
             battery: None,
             ai: None,
+            ime_icon: None,
         });
     }
     out.push(Item {
@@ -186,10 +195,11 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
         texts: vec![stats.input_method.layout.clone()],
         battery: None,
         ai: None,
+        ime_icon: stats.input_method.icon.clone(),
     });
     if opts.ai {
         if let Some((label, pct, live)) = ai_badge() {
-            out.push(Item { icon: IconKind::Ai, slot: Some(StatusSlot::Ai), texts: vec![label], battery: None, ai: Some((pct, live)) });
+            out.push(Item { icon: IconKind::Ai, slot: Some(StatusSlot::Ai), texts: vec![label], battery: None, ai: Some((pct, live)), ime_icon: None });
         }
     }
     if let Some(b) = stats.battery.clone() {
@@ -199,19 +209,21 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
             texts: vec![battery_label(stats, opts)],
             battery: Some(b),
             ai: None,
+            ime_icon: None,
         });
     }
     let _ = net;
-    out.push(Item { icon: IconKind::Wifi, slot: Some(StatusSlot::Wifi), texts: Vec::new(), battery: None, ai: None });
-    out.push(Item { icon: IconKind::Apps, slot: Some(StatusSlot::Apps), texts: vec!["\u{F0E2}".into()], battery: None, ai: None });
-    out.push(Item { icon: IconKind::Search, slot: Some(StatusSlot::Search), texts: vec!["\u{E721}".into()], battery: None, ai: None });
-    out.push(Item { icon: IconKind::Cc, slot: Some(StatusSlot::ControlCenter), texts: Vec::new(), battery: None, ai: None });
+    out.push(Item { icon: IconKind::Wifi, slot: Some(StatusSlot::Wifi), texts: Vec::new(), battery: None, ai: None, ime_icon: None });
+    out.push(Item { icon: IconKind::Apps, slot: Some(StatusSlot::Apps), texts: vec!["\u{F0E2}".into()], battery: None, ai: None, ime_icon: None });
+    out.push(Item { icon: IconKind::Search, slot: Some(StatusSlot::Search), texts: vec!["\u{E721}".into()], battery: None, ai: None, ime_icon: None });
+    out.push(Item { icon: IconKind::Cc, slot: Some(StatusSlot::ControlCenter), texts: Vec::new(), battery: None, ai: None, ime_icon: None });
     out.push(Item {
         icon: IconKind::Clock,
         slot: Some(StatusSlot::Calendar),
         texts: vec![stats.date_text(), stats.time_text()],
         battery: None,
         ai: None,
+        ime_icon: None,
     });
     out
 }
@@ -232,8 +244,12 @@ fn item_width(item: &Item, dpi: f64) -> f64 {
             item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
         }
         IconKind::Ime => {
-            let f = font(TEXT_SIZE, 500, dpi);
-            item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
+            if item.ime_icon.is_some() {
+                ICON_SIZE
+            } else {
+                let f = font(TEXT_SIZE, 500, dpi);
+                item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
+            }
         }
         IconKind::Apps | IconKind::Search => {
             let f = glyph_font(GLYPH_PX, dpi);
@@ -343,6 +359,51 @@ fn draw_text(
     let tf = origin.pre_translate(x as f32, y).pre_scale(1.0 / dpi, 1.0 / dpi);
     let pp = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
     pm.draw_pixmap(0, 0, pix.as_ref(), &pp, tf, None);
+}
+
+type ImeIconCache = HashMap<(String, i32, u32), Option<Rc<Pixmap>>>;
+
+fn ime_icon_pixmap(icon: &InputIcon, px: u32) -> Option<Rc<Pixmap>> {
+    thread_local! {
+        static CACHE: RefCell<ImeIconCache> = RefCell::new(HashMap::new());
+    }
+    let key = (icon.file.to_ascii_lowercase(), icon.index, px);
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let pm = load_ime_icon(icon, px).map(Rc::new);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(key, pm.clone());
+    });
+    pm
+}
+
+fn load_ime_icon(icon: &InputIcon, px: u32) -> Option<Pixmap> {
+    let px = px.clamp(1, 256);
+    let w = crate::shell::wide(&icon.file);
+    let mut hicon = HICON::default();
+    let result = unsafe { SHDefExtractIconW(PCWSTR(w.as_ptr()), icon.index, 0, Some(&mut hicon), None, px) };
+    if hicon.0.is_null() {
+        return None;
+    }
+    let image = result.ok().ok().and_then(|_| gfx::icon_pixmap(hicon, px));
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    image
+}
+
+fn draw_ime_icon(pm: &mut PixmapMut, origin: Transform, left: f32, cy: f32, icon: &InputIcon, dpi: f64) {
+    let px = (ICON_SIZE * dpi).round().max(1.0) as u32;
+    let Some(pix) = ime_icon_pixmap(icon, px) else { return };
+    let top = cy - (ICON_SIZE / 2.0) as f32;
+    let tf = origin.pre_translate(left, top).pre_scale(1.0 / dpi as f32, 1.0 / dpi as f32);
+    let pp = PixmapPaint { opacity: VALUE_ALPHA, quality: FilterQuality::Bilinear, ..Default::default() };
+    pm.draw_pixmap(0, 0, pix.as_ref().as_ref(), &pp, tf, None);
 }
 
 fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item, net: Net) {
@@ -661,9 +722,13 @@ pub fn draw_status_capsule(
                 draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
             }
             IconKind::Ime => {
-                let f = font(TEXT_SIZE, 500, dpi);
-                let text = item.texts.first().map(String::as_str).unwrap_or("");
-                draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+                if let Some(icon) = &item.ime_icon {
+                    draw_ime_icon(pm, origin, cx as f32, cy, icon, dpi);
+                } else {
+                    let f = font(TEXT_SIZE, 500, dpi);
+                    let text = item.texts.first().map(String::as_str).unwrap_or("");
+                    draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+                }
             }
             IconKind::Ai => {
                 draw_icon(pm, origin, x_dip, cy, item, nets);
@@ -694,7 +759,7 @@ mod tests {
             mem_total_gb: None,
             battery: None,
             clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
-            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1) },
+            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1), icon: None },
         }
     }
 
@@ -785,6 +850,19 @@ mod tests {
     }
 
     #[test]
+    fn third_party_ime_icon_uses_icon_width_and_slot() {
+        let mut s = clock_stats();
+        let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
+        let text_w = status_width(&s, &opts, Net::Off, 1.0);
+        s.input_method.icon = Some(crate::system_stats::InputIcon { file: "x.dll".into(), index: 0 });
+        let icon_w = status_width(&s, &opts, Net::Off, 1.0);
+        assert!(icon_w > text_w);
+        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let layout = slots.iter().find(|(slot, _, _)| *slot == StatusSlot::KeyboardLayout).copied().unwrap();
+        assert!(layout.2 >= ICON_SIZE);
+    }
+
+    #[test]
     fn input_method_buttons_toggle_mode_and_switch_layout() {
         let s = clock_stats();
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
@@ -857,7 +935,7 @@ mod tests {
             mem_total_gb: Some(31.8),
             battery: Some(BatteryStatus { percent: 84, plugged_in: false, charging: false }),
             clock: ClockInfo { hour: 12, minute: 12, day: 1, weekday: 2, month: 12 },
-            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1) },
+            input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1), icon: None },
         };
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
         let rw = resource_width(&s, dpi);

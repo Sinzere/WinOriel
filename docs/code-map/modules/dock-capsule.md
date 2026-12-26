@@ -22,11 +22,11 @@
 ## `src/capsule.rs`
 
 - **职责**：胶囊任务栏几何与绘制：应用图标胶囊、资源胶囊（CPU/内存）、设备状态胶囊（tray/AI/输入法/电池/Wi-Fi/Apps/Search/CC/Clock）；提供宽度、槽位、命中和三段绘制（`src/capsule.rs:1-2,14-95,169-312,552-680`）。
-- **关键符号/行号**：常量 `CAPSULE_HEIGHT/GAP/APPS_CAPSULE_PAD/CAPSULE_ICON/CAPSULE_ICON_GAP` 14-24；`StatusOptions` 45；`StatusSlot` 53-65（Tray, ImeMode, KeyboardLayout, Ai, Battery, Wifi, Apps, Search, ControlCenter, Calendar）；`StatusAction` 68-73；`extra`/`action` 75-94；`items` 169-195；`item_width` ~228；`resource_items`/`resource_width` 275；`status_width` 285；`status_slots` 291；`status_slot_at` 307；`draw_capsule` 552；`draw_resource_capsule` 562；`draw_status_capsule` 598；测试 684-864。
-- **直接依赖**：`menubar`（`Extra`/`Net`，14 处引用）、`system_stats`（`SystemStats`/`InputMethod`）、`ai_usage`、`fly_ai`、`i18n`、`gfx`。
+- **关键符号/行号**：常量 `CAPSULE_HEIGHT/GAP/APPS_CAPSULE_PAD/CAPSULE_ICON/CAPSULE_ICON_GAP` 14-24；`StatusOptions` 45；`StatusSlot` 53-65（Tray, ImeMode, KeyboardLayout, Ai, Battery, Wifi, Apps, Search, ControlCenter, Calendar）；`StatusAction` 68-73；`extra`/`action` 75-94；`Item` 119（含 `ime_icon`）；`items` 176-225；`item_width` ~228；`ime_icon_pixmap` 366 / `load_ime_icon` 385 / `draw_ime_icon` 400（第三方 IME 图标缓存与绘制）；`resource_items`/`resource_width` 275；`status_width` 285；`status_slots` 291；`status_slot_at` 307；`draw_capsule` 552；`draw_resource_capsule` 562；`draw_status_capsule` 657；测试 684-900。
+- **直接依赖**：`menubar`（`Extra`/`Net`，14 处引用）、`system_stats`（`SystemStats`/`InputMethod`/`InputIcon`）、`ai_usage`、`fly_ai`、`i18n`、`gfx`、Win32 Shell/WindowsAndMessaging（`SHDefExtractIconW`/`DestroyIcon`）。
 - **被依赖**：`dock.rs`（宽度/槽位/命中/锚点/绘制/frame_key）。
-- **共享状态/风险**：`items()` 顺序决定槽位顺序与宽度；新增 `ImeMode`/`KeyboardLayout` 改变状态胶囊布局；`status_slot_at` 与绘制必须同一数据源；输入法 `mode` 为 `None` 时不显示模式按钮但保留布局按钮（`174-188`；测试 `808-816`）。
-- **测试**：12 tests / 1 ignored（`684-864`）：资源/状态宽度 706-756、空统计、槽位覆盖 772、IME 按钮顺序/命中/action 788、英文布局隐藏 mode 808、文本宽度 819、side inset 829、snapshot ignored 840。
+- **共享状态/风险**：`items()` 顺序决定槽位顺序与宽度；新增 `ImeMode`/`KeyboardLayout` 改变状态胶囊布局；`status_slot_at` 与绘制必须同一数据源；输入法 `mode` 为 `None` 时不显示模式按钮但保留布局按钮（`174-188`；测试 `808-816`）；第三方 IME 图标按 `(file,index,px)` 线程本地缓存，宽度固定 `ICON_SIZE`，与文字徽标共用同一槽位几何。
+- **测试**：13 tests / 1 ignored（`684-900`）：资源/状态宽度 706-756、空统计、槽位覆盖 772、第三方 IME 图标宽度/槽位、IME 按钮顺序/命中/action 788、英文布局隐藏 mode 808、文本宽度 819、side inset 829、snapshot ignored 840。
 
 ## `src/menu.rs`
 

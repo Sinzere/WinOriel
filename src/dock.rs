@@ -3151,6 +3151,8 @@ impl Dock {
         k.push(ime.lang as u64 | ((ime.conversion.unwrap_or(u32::MAX) as u64) << 16));
         k.push(hash(ime.mode.as_deref()));
         k.push(hash(Some(ime.layout.as_str())));
+        k.push(hash(ime.icon.as_ref().map(|i| i.file.as_str())));
+        k.push(ime.icon.as_ref().map_or(u64::MAX, |i| i.index as u32 as u64));
         k.push(self.backdrop_gen); // last: a frame differing only here redraws just the glass
         k
     }
