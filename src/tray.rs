@@ -77,7 +77,32 @@ fn taskbar_created() -> u32 {
 /// (issue #11). They never hear our TaskbarCreated, so their icons stay with Explorer.
 const DONT_TELL: &[&str] = &["lively.exe", "livelywpf.exe"];
 
+/// Processes that own Explorer's internal taskbar/system icons (volume, network, power and shell controls),
+/// not third-party background apps. Windows' taskbar keeps those out of its overflow grid too.
+const SHELL_TRAY_HOSTS: &[&str] = &["explorer.exe", "shellexperiencehost.exe", "shellhost.exe", "startmenuexperiencehost.exe"];
+
+fn is_shell_tray_host(exe: Option<&str>) -> bool {
+    let Some(exe) = exe else { return false };
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_ascii_lowercase();
+    SHELL_TRAY_HOSTS.contains(&name.as_str())
+}
+
+/// Windows' own fixed indicators and privacy signs. Some are already drawn in the capsule's status slots
+/// (network and battery) and none are app overflow items on the Windows taskbar. Windows Security keeps its
+/// own program (SecurityHealthSystray.exe) and stays, as it does in the Windows overflow.
+fn is_system_indicator_guid(guid: Option<GUID>) -> bool {
+    let Some(g) = guid else { return false };
+    g.data2 == 0x23E3
+        && g.data3 == 0x4229
+        && g.data4 == [0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C]
+        && matches!(g.data1, 0x7820AE73 | 0x7820AE74 | 0x7820AE75 | 0x7820AE76 | 0x7820AE77 | 0x7820AE82 | 0x7820AE83)
+}
+
 fn told(exe: Option<&str>) -> bool {
+    // Never ask Explorer or a shell host to re-register its internal system icons into our temporary host.
+    if is_shell_tray_host(exe) {
+        return false;
+    }
     let Some(exe) = exe else { return true };
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_ascii_lowercase();
     !DONT_TELL.contains(&name.as_str())
@@ -181,10 +206,12 @@ fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
     (g != GUID::zeroed()).then_some(g)
 }
 
-fn app_name(hwnd: u32) -> String {
+fn owner_exe(hwnd: u32) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
     let pid = crate::shell::window_pid(HWND(hwnd as usize as *mut _));
-    let exe = crate::shell::Shell::default().process_info(pid).0;
-    exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default()
+    crate::shell::Shell::default().process_info(pid).0
 }
 
 /// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
@@ -203,12 +230,19 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
     let now = Instant::now();
     match msg {
         0 | 1 => {
-            // NIM_ADD / NIM_MODIFY
+            // NIM_ADD / NIM_MODIFY: accept system shell icons so callers don't retry, but leave them out of
+            // the app overflow grid just like Windows' taskbar overflow (volume and battery live on the taskbar
+            // itself, and Explorer's own shell windows are not background apps).
+            let exe = owner_exe(hwnd);
+            if is_shell_tray_host(exe.as_deref()) || is_system_indicator_guid(guid) {
+                return true;
+            }
             let i = match pos {
                 Some(p) => p,
                 None => {
+                    let name = exe.as_deref().map(|e| crate::shell::friendly_name(Some(e), None, "")).unwrap_or_default();
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name: app_name(hwnd), hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
+                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }
@@ -412,5 +446,47 @@ mod tests {
         assert!(!super::told(Some("livelywpf.exe")));
         assert!(super::told(Some(r"C:\Program Files\Steam\steam.exe")));
         assert!(super::told(None));
+    }
+
+    #[test]
+    fn shell_system_icons_are_kept_out_of_the_app_overflow() {
+        assert!(!super::told(Some(r"C:\WINDOWS\Explorer.EXE")));
+        assert!(!super::told(Some(r"C:\Windows\System32\ShellHost.exe")));
+        assert!(!super::told(Some("ShellExperienceHost.exe")));
+        assert!(!super::told(Some("StartMenuExperienceHost.exe")));
+        assert!(super::is_shell_tray_host(Some(r"C:\WINDOWS\explorer.exe")));
+        assert!(super::is_shell_tray_host(Some("shellhost.exe")));
+        // App icons from Microsoft/shell-adjacent programs stay, just like in Windows' tray overflow.
+        assert!(super::told(Some(r"C:\Windows\System32\SecurityHealthSystray.exe")));
+        assert!(!super::is_shell_tray_host(Some(r"C:\Windows\System32\SecurityHealthSystray.exe")));
+
+        let sys_guid = |d1: u32| GUID::from_values(d1, 0x23E3, 0x4229, [0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C]);
+        for d1 in [0x7820AE73, 0x7820AE74, 0x7820AE75, 0x7820AE76, 0x7820AE77, 0x7820AE82, 0x7820AE83] {
+            assert!(super::is_system_indicator_guid(Some(sys_guid(d1))));
+        }
+        assert!(!super::is_system_indicator_guid(None));
+        // Volume family neighbours that ARE valid overflow items (Bluetooth / hardware / USB) must not match.
+        assert!(!super::is_system_indicator_guid(Some(sys_guid(0x7820AE78))));
+        assert!(!super::is_system_indicator_guid(Some(sys_guid(0x7820AE81))));
+        assert!(!super::is_system_indicator_guid(Some(GUID::from_values(0x6DA68F06, 0x00F1, 0x4E6E, [0x81, 0x58, 0x7F, 0x1F, 0xFD, 0x4F, 0x9D, 0xB9]))));
+
+        // A system-indicator NIM_ADD is acknowledged without creating a cell; a non-system add still creates one.
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 1024];
+        packet[4] = 0; // NIM_ADD at b[4]
+        let flags: u32 = 0x20; // NIF_GUID
+        packet[8 + 12..8 + 16].copy_from_slice(&flags.to_le_bytes());
+        let vol = sys_guid(0x7820AE73);
+        packet[8 + 936..8 + 940].copy_from_slice(&vol.data1.to_le_bytes());
+        packet[8 + 940..8 + 942].copy_from_slice(&vol.data2.to_le_bytes());
+        packet[8 + 942..8 + 944].copy_from_slice(&vol.data3.to_le_bytes());
+        packet[8 + 944..8 + 952].copy_from_slice(&vol.data4);
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons.is_empty());
+
+        // Clear GUID flag: same packet is now a plain icon and gets hosted.
+        packet[8 + 12..8 + 16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
     }
 }
