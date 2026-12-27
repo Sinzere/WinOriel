@@ -15,8 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-/// IMC_GETCONVERSIONMODE: not exposed by the windows crate, but the value is stable in imm.h.
+/// IMC_GETCONVERSIONMODE / IMC_GETOPENSTATUS: not exposed by the windows crate, but the values are stable in imm.h.
 const IMC_GETCONVERSIONMODE: u32 = 0x0001;
+const IMC_GETOPENSTATUS: u32 = 0x0005;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatteryStatus {
@@ -363,10 +364,19 @@ pub fn input_method_from(lang: u16, conversion: Option<u32>) -> InputMethod {
     }
 }
 
+/// Third-party IMEs (e.g. WeType) switch 中/英 through the IME open status while leaving
+/// IMC_GETCONVERSIONMODE unchanged. An off status means alphanumeric/English mode.
+fn effective_conversion(conversion: Option<u32>, open: Option<u32>) -> Option<u32> {
+    match (conversion, open) {
+        (Some(m), Some(0)) => Some(m & !IME_CMODE_NATIVE.0),
+        (c, _) => c,
+    }
+}
+
 /// The foreground thread's active input locale and (for an IME) its conversion mode.
 pub fn current_input_method() -> InputMethod {
-    let Some((lang, conversion)) = foreground_input() else { return InputMethod::default() };
-    let mut method = input_method_from(lang, conversion);
+    let Some((lang, conversion, open)) = foreground_input() else { return InputMethod::default() };
+    let mut method = input_method_from(lang, effective_conversion(conversion, open));
     if let Some(profile) = active_input_profile() {
         if profile.is_ime && !profile.builtin {
             if let Some(c) = profile.description.chars().next() {
@@ -378,7 +388,7 @@ pub fn current_input_method() -> InputMethod {
     method
 }
 
-fn foreground_input() -> Option<(u16, Option<u32>)> {
+fn foreground_input() -> Option<(u16, Option<u32>, Option<u32>)> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
@@ -391,6 +401,7 @@ fn foreground_input() -> Option<(u16, Option<u32>)> {
         }
         let lang = (hkl.0 as usize & 0xFFFF) as u16;
         let mut conversion = None;
+        let mut open = None;
         if ImmIsIME(hkl).as_bool() {
             let ime = ImmGetDefaultIMEWnd(fg);
             if !ime.0.is_null() {
@@ -406,10 +417,22 @@ fn foreground_input() -> Option<(u16, Option<u32>)> {
                 );
                 if ok.0 != 0 {
                     conversion = Some(result as u32);
+                    let ok = SendMessageTimeoutW(
+                        ime,
+                        WM_IME_CONTROL,
+                        WPARAM(IMC_GETOPENSTATUS as usize),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        80,
+                        Some(&mut result),
+                    );
+                    if ok.0 != 0 {
+                        open = Some(result as u32);
+                    }
                 }
             }
         }
-        Some((lang, conversion))
+        Some((lang, conversion, open))
     }
 }
 
@@ -421,7 +444,7 @@ pub fn toggle_conversion_mode(mode: u32) -> u32 {
 /// the native Windows taskbar input indicator does.
 pub fn toggle_ime_mode() -> bool {
     unsafe {
-        let Some((_, Some(mode))) = foreground_input() else { return false };
+        let Some((_, Some(mode), _)) = foreground_input() else { return false };
         let fg = GetForegroundWindow();
         let ime = ImmGetDefaultIMEWnd(fg);
         if ime.0.is_null() {
@@ -603,5 +626,28 @@ mod tests {
         let mut c = stats();
         c.input_method = english_mode;
         assert_ne!(a, c, "Shift 中/英 toggle must invalidate the sampled status frame");
+    }
+
+    #[test]
+    fn third_party_ime_open_status_switches_mode() {
+        let chinese = effective_conversion(Some(IME_CMODE_NATIVE.0), Some(1));
+        let english = effective_conversion(Some(IME_CMODE_NATIVE.0), Some(0));
+        assert_eq!(input_mode_label(0x0804, chinese).as_deref(), Some("中"));
+        assert_eq!(input_mode_label(0x0804, english).as_deref(), Some("英"));
+        assert_eq!(
+            input_method_from(0x0804, chinese).mode,
+            input_method_from(0x0804, Some(IME_CMODE_NATIVE.0)).mode
+        );
+        assert_eq!(input_method_from(0x0804, english).mode.as_deref(), Some("英"));
+    }
+
+    #[test]
+    fn builtin_ime_conversion_still_switches_mode() {
+        let chinese = effective_conversion(Some(IME_CMODE_NATIVE.0 | 0x400), Some(1));
+        let english = effective_conversion(Some(0x400), Some(1));
+        assert_eq!(input_mode_label(0x0804, chinese).as_deref(), Some("中"));
+        assert_eq!(input_mode_label(0x0804, english).as_deref(), Some("英"));
+        assert_eq!(effective_conversion(Some(IME_CMODE_NATIVE.0), None), Some(IME_CMODE_NATIVE.0));
+        assert_eq!(effective_conversion(None, Some(0)), None);
     }
 }
