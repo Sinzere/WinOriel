@@ -824,11 +824,11 @@ impl Dock {
     }
 
     fn status_width_now(&self) -> f64 {
-        capsule::status_width(&self.stats, &self.status_options(), self.net, self.dpi)
+        capsule::status_width(&self.stats, &self.status_options(), self.net, self.dpi, self.cfg.capsule_scale)
     }
 
     fn resource_width_now(&self) -> f64 {
-        capsule::resource_width(&self.stats, self.dpi)
+        capsule::resource_width(&self.stats, self.dpi, self.cfg.capsule_scale)
     }
 
     fn status_slot_at_cursor(&self, mx: f64, my: f64) -> Option<capsule::StatusSlot> {
@@ -839,7 +839,7 @@ impl Dock {
         if mx < self.status_left || mx > self.status_left + self.status_w || my < py - 4.0 || my > py + ph + 4.0 {
             return None;
         }
-        capsule::slot_at_in_boxes(&self.status_item_boxes, mx - self.status_left)
+        capsule::slot_at_in_boxes(&self.status_item_boxes, mx - self.status_left, self.cfg.capsule_scale)
     }
 
     /// Screen-px anchor `(right, top)` of a status capsule item, for flyouts opening above the taskbar.
@@ -860,10 +860,10 @@ impl Dock {
             BarExtra::Settings => return None,
         };
         let dpi = self.dpi;
-        let sr = match capsule::slot_right_in_boxes(&self.status_item_boxes, slot) {
+        let sr = match capsule::slot_right_in_boxes(&self.status_item_boxes, slot, self.cfg.capsule_scale) {
             Some(r) => r,
             None => {
-                let slots = capsule::status_slots(&self.stats, &self.status_options(), self.net, dpi);
+                let slots = capsule::status_slots(&self.stats, &self.status_options(), self.net, dpi, self.cfg.capsule_scale);
                 let (_, sx, sw) = slots.into_iter().find(|(s, _, _)| *s == slot)?;
                 sx + sw
             }
@@ -876,7 +876,7 @@ impl Dock {
     }
 
     fn b(&self) -> f64 {
-        let nominal = if self.capsule() { capsule::CAPSULE_ICON } else { self.cfg.icon_size };
+        let nominal = if self.capsule() { capsule::capsule_icon(self.cfg.capsule_scale) } else { self.cfg.icon_size };
         nominal.min(self.fit_b)
     }
     /// Distance from the plate to the bottom of the screen (Settings: Distance from the screen edge). The window,
@@ -1005,22 +1005,26 @@ impl Dock {
     }
     fn gap(&self) -> f64 {
         if self.capsule() {
-            return capsule::CAPSULE_ICON_GAP;
+            return capsule::icon_gap(self.cfg.capsule_scale);
         }
         (self.b() * 0.14).round()
+    }
+
+    fn cap_gap(&self) -> f64 {
+        capsule::capsule_gap(self.cfg.capsule_scale)
     }
 
     /// Space before the first icon and after the last. A side plate's end caps are round, so the inset
     /// is the corner radius; otherwise an icon near the end draws past the glass.
     fn along_pad(&self) -> f64 {
         if self.capsule() {
-            return capsule::APPS_CAPSULE_PAD;
+            return capsule::apps_pad(self.cfg.capsule_scale);
         }
         if self.edge().vertical() { RADIUS } else { PAD_X }
     }
     fn plate_h(&self) -> f64 {
         if self.capsule() {
-            return capsule::CAPSULE_HEIGHT;
+            return capsule::capsule_height(self.cfg.capsule_scale);
         }
         self.b() + PAD * 2.0
     }
@@ -1314,11 +1318,16 @@ impl Dock {
             self.drawn.clear();
             self.wake();
         }
-        // the gap moves the window and the AppBar strip, so it is laid out again like a size change
-        let look = old.icon_size != self.cfg.icon_size || old.magnify != self.cfg.magnify || old.icon_tiles != self.cfg.icon_tiles || old.dock_gap != self.cfg.dock_gap;
+        // the gap and capsule scale move the window and the AppBar strip, so they are laid out again like a size change
+        let look = old.icon_size != self.cfg.icon_size || old.capsule_scale != self.cfg.capsule_scale || old.magnify != self.cfg.magnify || old.icon_tiles != self.cfg.icon_tiles || old.dock_gap != self.cfg.dock_gap;
         if relayout && (look || self.look_pending) {
             self.look_pending = false;
             self.apply_display();
+            if self.capsule() {
+                // snap status boxes to the new layout instead of gliding from stale widths on release
+                self.status_item_boxes.clear();
+                self.resource_item_boxes.clear();
+            }
         } else if look {
             self.look_pending = true;
         }
@@ -1948,7 +1957,8 @@ impl Dock {
             return;
         }
         let b = (self.along_limit() - 2.0 * 16.0 - self.along_pad() * 2.0 - 1.0) / (n * 1.14);
-        let next = if b >= self.cfg.icon_size { f64::MAX } else { b.floor() };
+        let nominal = if self.capsule() { capsule::capsule_icon(self.cfg.capsule_scale) } else { self.cfg.icon_size };
+        let next = if b >= nominal { f64::MAX } else { b.floor() };
         if next != self.fit_b {
             self.fit_b = next;
             if !self.cfg.auto_hide {
@@ -1964,14 +1974,14 @@ impl Dock {
     fn fit_window(&mut self) {
         if self.capsule() {
             let (b, gap, pad, h) = (self.b(), self.gap(), self.along_pad(), self.plate_h());
-            let apps = app_capsule_layout(&self.items, b, gap, pad, h, capsule::CAPSULE_GAP, |_| 1.0).total_w;
+            let apps = app_capsule_layout(&self.items, b, gap, pad, h, self.cap_gap(), |_| 1.0).total_w;
             let resource = self.resource_width_now();
-            let res_gap = if resource > 1.0 { capsule::CAPSULE_GAP } else { 0.0 };
+            let res_gap = if resource > 1.0 { self.cap_gap() } else { 0.0 };
             let status = self.status_width_now();
-            let total = apps + res_gap + resource + capsule::CAPSULE_GAP + status;
+            let total = apps + res_gap + resource + self.cap_gap() + status;
             // spare width for the hover label and for metrics that grow a few pixels between refreshes
-            self.win_w = self.along_limit().min((total + 260.0).max(600.0));
-            self.win_h = self.bottom_gap() + self.plate_h() + 64.0;
+            self.win_w = self.along_limit().min((total + 260.0 * self.cfg.capsule_scale).max(600.0));
+            self.win_h = self.bottom_gap() + self.plate_h() + 64.0 * self.cfg.capsule_scale;
             return;
         }
         let (b, gap) = (self.b(), self.gap());
@@ -2796,8 +2806,8 @@ impl Dock {
         if capsule_mode {
             let k_geom = self.cfg.ease(dt, 20.0, 1.0);
             let target_status_w = self.status_width_now();
-            let target_sb = capsule::status_item_boxes(&self.stats, &self.status_options(), self.net, self.dpi);
-            let target_rb = capsule::resource_item_boxes(&self.stats, self.dpi);
+            let target_sb = capsule::status_item_boxes(&self.stats, &self.status_options(), self.net, self.dpi, self.cfg.capsule_scale);
+            let target_rb = capsule::resource_item_boxes(&self.stats, self.dpi, self.cfg.capsule_scale);
             let snap = self.status_item_boxes.is_empty();
             if snap {
                 self.status_w = target_status_w;
@@ -2828,9 +2838,10 @@ impl Dock {
         let (px0, _, pw0, _) = self.plate_box();
         let status_w = if capsule_mode { self.status_w } else { 0.0 };
         let resource_w = if capsule_mode { self.resource_w } else { 0.0 };
-        let res_gap = if capsule_mode && target_resource_w > 1.0 { capsule::CAPSULE_GAP } else { 0.0 };
+        let cap_gap = self.cap_gap();
+        let res_gap = if capsule_mode && target_resource_w > 1.0 { cap_gap } else { 0.0 };
         let (hover_l, hover_r) = if capsule_mode {
-            (self.plate_left, self.plate_left + self.plate_w + res_gap + resource_w + capsule::CAPSULE_GAP + status_w)
+            (self.plate_left, self.plate_left + self.plate_w + res_gap + resource_w + cap_gap + status_w)
         } else {
             (self.plate_left, self.plate_left + self.plate_w)
         };
@@ -2866,9 +2877,9 @@ impl Dock {
 
         // magnification targets come from the resting layout so they don't feed back on themselves
         let pad = self.along_pad();
-        let rest_layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, capsule::CAPSULE_GAP, |_| 1.0));
+        let rest_layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, cap_gap, |_| 1.0));
         let rest_w = rest_layout.as_ref().map_or_else(|| self.width(|_| 1.0) + pad * 2.0, |l| l.total_w);
-        let group_w = rest_w + if capsule_mode { res_gap + resource_w + capsule::CAPSULE_GAP + status_w } else { 0.0 };
+        let group_w = rest_w + if capsule_mode { res_gap + resource_w + cap_gap + status_w } else { 0.0 };
         let rest_left = (span - group_w).max(0.0) / 2.0;
         let mut x = rest_left + pad;
         let r = b * 2.9;
@@ -2912,16 +2923,16 @@ impl Dock {
         }
         self.items.retain(|i| !(i.leaving && i.presence < 0.02));
 
-        let layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, capsule::CAPSULE_GAP, |it| it.scale));
+        let layout = capsule_mode.then(|| app_capsule_layout(&self.items, b, gap, pad, plate_h, cap_gap, |it| it.scale));
         if capsule_mode {
             let layout = layout.as_ref().unwrap();
             self.plate_w = layout.total_w;
-            let total = self.plate_w + res_gap + resource_w + capsule::CAPSULE_GAP + status_w;
+            let total = self.plate_w + res_gap + resource_w + cap_gap + status_w;
             self.plate_left = ((span - total) / 2.0).max(0.0);
             self.resource_w = resource_w;
             self.resource_left = self.plate_left + self.plate_w + res_gap;
             self.status_w = status_w;
-            self.status_left = self.resource_left + resource_w + capsule::CAPSULE_GAP;
+            self.status_left = self.resource_left + resource_w + cap_gap;
             for g in 0..APP_CAPSULE_PLATES {
                 let (left, width) = layout.plates[g];
                 self.app_plates[g] = (self.plate_left + left, width);
@@ -3179,7 +3190,7 @@ impl Dock {
         let f = |v: f64| v.to_bits();
         let mut k = vec![
             px.0 as u64, px.1 as u64, f(win_x), f(win_y), f(slide), f(plate_top), f(plate_bottom), f(self.plate_left),
-            f(self.plate_w), f(self.resource_left), f(self.resource_w), f(self.status_left), f(self.status_w),
+            f(self.plate_w), f(self.resource_left), f(self.resource_w), f(self.status_left), f(self.status_w), f(self.cfg.capsule_scale),
             f(self.seps.iter().sum::<f64>() + self.seps.len() as f64 * 1e5), f(self.label_alpha), f(self.label_at.0), f(self.label_at.1),
             self.hovered.map_or(u64::MAX, |h| h as u64),
             self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64),
@@ -3275,7 +3286,7 @@ impl Dock {
                 &item.name
             };
             if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
-                let font = Font { face: gfx::ui_face(), px: (13.0 * dpi).round() as i32, weight: 400 };
+                let font = Font { face: gfx::ui_face(), px: (13.0 * self.cfg.capsule_scale * dpi).round().max(1.0) as i32, weight: 400 };
                 self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
             }
         }
@@ -3332,10 +3343,11 @@ impl Dock {
         // tooltip label above the hovered app icon
         if let (Some(i), Some((_, txt))) = (self.hovered, &self.label) {
             let it = &self.items[i];
-            let (lw, lh) = (txt.width() as f64 / dpi + 20.0, txt.height() as f64 / dpi + 9.0);
+            let sc = self.cfg.capsule_scale;
+            let (lw, lh) = (txt.width() as f64 / dpi + 20.0 * sc, txt.height() as f64 / dpi + 9.0 * sc);
             let (_, iy) = self.icon_xy(it.x, it.size, 0.0);
             let lx = (it.x + it.size * it.wide / 2.0 - lw / 2.0).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
-            self.label_at = (lx, iy - lh - 10.0, lw, lh);
+            self.label_at = (lx, iy - lh - 10.0 * sc, lw, lh);
         }
 
         let mut key = self.frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
@@ -3352,6 +3364,7 @@ impl Dock {
         let status_opts = self.status_options();
         let status_hover = self.status_hover;
         let net = self.net;
+        let scale = self.cfg.capsule_scale;
         let label_alpha = self.label_alpha;
         let label_at = self.label_at;
         let Some(surface) = self.surface.as_mut() else { return };
@@ -3368,7 +3381,7 @@ impl Dock {
         let status_pos: Vec<(f64, f64)> = self.status_item_boxes.iter().map(|(_, x, w)| (*x, *w)).collect();
         if resource_w > 1.0 {
             let rect = capsule::CapsuleRect { x: resource_left as f32, y: pt, w: resource_w as f32, h: phgt };
-            capsule::draw_resource_capsule(&mut pm, base, rect, &stats, dpi, &resource_pos);
+            capsule::draw_resource_capsule(&mut pm, base, rect, &stats, dpi, &resource_pos, scale);
         }
         if status_w > 1.0 {
             let paint = capsule::StatusCapsulePaint {
@@ -3377,6 +3390,7 @@ impl Dock {
                 opts: &status_opts,
                 net,
                 dpi,
+                scale,
                 hover: status_hover,
                 pos: &status_pos,
             };
@@ -3389,7 +3403,7 @@ impl Dock {
             if !hot {
                 continue;
             }
-            let box_sz = size + 8.0;
+            let box_sz = size + 8.0 * scale;
             let (bx, by) = (ix + size / 2.0 - box_sz / 2.0, iy + size / 2.0 - box_sz / 2.0);
             if let Some(bg) = gfx::rrect(bx as f32, by as f32, box_sz as f32, box_sz as f32, (box_sz * 0.26) as f32) {
                 let mut paint = Paint::default();
@@ -3418,10 +3432,10 @@ impl Dock {
             if a <= 0.01 {
                 continue;
             }
-            let w = if active { 14.0 } else { 6.0 };
-            let h = 3.0;
+            let w = (if active { 14.0 } else { 6.0 }) * scale;
+            let h = 3.0 * scale;
             let cx = ix + size / 2.0;
-            let top = iy + size + 2.5;
+            let top = iy + size + 2.5 * scale;
             let left = cx - w / 2.0;
             if let Some(mark) = gfx::rrect(left as f32, top as f32, w as f32, h as f32, (h / 2.0) as f32) {
                 let mut paint = Paint::default();
@@ -3464,15 +3478,15 @@ impl Dock {
         if label_alpha > 0.01 {
             if let Some((_, txt)) = &self.label {
                 let (lx, ly, lw, lh) = label_at;
-                if let Some(bg) = gfx::rrect(lx as f32, ly as f32, lw as f32, lh as f32, 7.0) {
+                if let Some(bg) = gfx::rrect(lx as f32, ly as f32, lw as f32, lh as f32, (7.0 * scale) as f32) {
                     let mut paint = Paint::default();
                     paint.anti_alias = true;
                     paint.set_color(Color::from_rgba8(0x2A, 0x26, 0x26, (0xD8 as f64 * label_alpha) as u8));
                     pm.fill_path(&bg, &paint, FillRule::Winding, base, None);
                     paint.set_color(Color::from_rgba8(255, 255, 255, (0x40 as f64 * label_alpha) as u8));
-                    pm.stroke_path(&bg, &paint, &Stroke { width: 0.8, ..Default::default() }, base, None);
+                    pm.stroke_path(&bg, &paint, &Stroke { width: (0.8 * scale) as f32, ..Default::default() }, base, None);
                 }
-                let tf = Transform::from_translate(((lx + 10.0 + sox) * dpi).round() as f32, ((ly + 4.5 + soy) * dpi).round() as f32);
+                let tf = Transform::from_translate(((lx + 10.0 * scale + sox) * dpi).round() as f32, ((ly + 4.5 * scale + soy) * dpi).round() as f32);
                 pm.draw_pixmap(0, 0, txt.as_ref(), &PixmapPaint { opacity: label_alpha as f32, ..Default::default() }, tf, None);
             }
         }
@@ -4516,6 +4530,34 @@ mod app_capsule_layout_tests {
         assert_eq!(l.plates[1], (60.0, 58.0));
         assert_eq!(l.plates[2], (0.0, 0.0));
         assert_eq!(l.total_w, 118.0);
+    }
+
+    #[test]
+    fn capsule_scale_helpers_produce_uniformly_scaled_layout() {
+        let items = vec![item("winoriel:start", true), item("pin:a", false), item("pin:b", false), item("run:app", false)];
+        let at = |sc: f64| {
+            app_capsule_layout(
+                &items,
+                capsule::capsule_icon(sc),
+                capsule::icon_gap(sc),
+                capsule::apps_pad(sc),
+                capsule::capsule_height(sc),
+                capsule::capsule_gap(sc),
+                |_| 1.0,
+            )
+        };
+        let base = at(1.0);
+        for sc in [0.75, 1.25, 1.5] {
+            let l = at(sc);
+            assert!((l.total_w - base.total_w * sc).abs() < 1e-6);
+            for ((left, w), (bleft, bw)) in l.plates.iter().zip(base.plates.iter()) {
+                assert!((left - bleft * sc).abs() < 1e-6);
+                assert!((w - bw * sc).abs() < 1e-6);
+            }
+            for (x, bx) in l.item_x.iter().zip(base.item_x.iter()) {
+                assert!((x - bx * sc).abs() < 1e-6);
+            }
+        }
     }
 }
 

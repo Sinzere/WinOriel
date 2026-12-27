@@ -19,6 +19,7 @@ use crate::{push, Ev};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
     IconSize,
+    CapsuleScale,
     Magnify,
     AutoHide,
     Recents,
@@ -117,10 +118,14 @@ const CUSTOM_RGB: f64 = 1000.0;
 /// Write a change into a config. Returns false if nothing changed.
 pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
     let on = v >= 0.5;
-    let before = (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap);
+    let before = (c.icon_size, c.capsule_scale, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap);
     let flag = match k {
         Key::IconSize => {
             c.icon_size = v.round().clamp(config::ICON_SIZE.0, config::ICON_SIZE.1);
+            None
+        }
+        Key::CapsuleScale => {
+            c.capsule_scale = ((v * 20.0).round() / 20.0).clamp(config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1);
             None
         }
         Key::Magnify => {
@@ -256,7 +261,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             *f = on;
             changed
         }
-        None => before != (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap),
+        None => before != (c.icon_size, c.capsule_scale, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap),
     }
 }
 
@@ -347,8 +352,14 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
     match p {
         0 => {
+            // Capsule mode uses its own proportional scale; the classic IconSize value stays untouched.
+            let size_row = if c.dock_style == "capsule" {
+                Row::Slider(Key::CapsuleScale, "Capsule size", config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1)
+            } else {
+                Row::Slider(Key::IconSize, "Size", 32.0, 96.0)
+            };
             v.push(("", vec![
-                Row::Slider(Key::IconSize, "Size", 32.0, 96.0),
+                size_row,
                 Row::Slider(Key::Magnify, "Magnification", 1.0, 3.0),
                 Row::Slider(Key::DockGap, "Distance from the screen edge", config::DOCK_GAP.0, config::DOCK_GAP.1),
                 Row::Menu(Key::DockPosition, "Dock position screen", &POS_NAMES),
@@ -488,6 +499,7 @@ impl Settings {
         let v = self.value(k);
         match k {
             Key::IconSize | Key::DockGap => crate::i18n::fmt!("{v:.0} px", "{v:.0} 像素"),
+            Key::CapsuleScale => format!("{:.0}%", v * 100.0),
             Key::Magnify => {
                 if v <= 1.001 {
                     t("Off").into()
@@ -504,13 +516,19 @@ impl Settings {
 
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
-        let mut every = Config::default();
-        (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
-        (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
-            Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
-            _ => None,
-        })
+        for style in config::DOCK_STYLES {
+            let mut every = Config::default();
+            every.dock_style = style.into();
+            (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
+            (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
+            if let Some(r) = (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
+                Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
+                _ => None,
+            }) {
+                return Some(r);
+            }
+        }
+        None
     }
 
     fn key_of(id: u32) -> Option<Key> {
@@ -697,6 +715,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     match k {
         Key::IconSize => c.icon_size,
+        Key::CapsuleScale => c.capsule_scale,
         Key::Magnify => c.magnify,
         Key::GenieMs => c.genie_ms,
         Key::MagnifySpeed => c.magnify_speed,
@@ -756,13 +775,13 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 49] = [
-    Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
+const ALL: [Key; 51] = [
+    Key::IconSize, Key::CapsuleScale, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::DockStyle, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen,
+    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::OpenAtLogin,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1134,6 +1153,43 @@ mod tests {
         assert_eq!(c.dock_style, "capsule");
         let row = CHOICES.iter().position(|&k| k == Key::DockStyle).unwrap() as u32;
         assert!(ID_CHOICE + 10 * row + DOCK_STYLE_NAMES.len() as u32 - 1 < ID_CHOICE + 10 * CHOICES.len() as u32);
+    }
+
+    #[test]
+    fn capsule_scale_slider_scales_and_clamps_independently_of_classic_size() {
+        assert_eq!(Config::default().capsule_scale, 1.0);
+        assert_eq!(Settings::range(Key::CapsuleScale), Some((config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1)));
+        assert_eq!(Settings::range(Key::IconSize), Some((32.0, 96.0)));
+        let mut c = Config::default();
+        assert!(apply(&mut c, Key::CapsuleScale, 1.24));
+        assert_eq!(c.capsule_scale, 1.25);
+        assert_eq!(Settings { cfg: c.clone(), started: restart_state(&c), confirm_reset: false, pane: 0, login_at: false }.label(Key::CapsuleScale), "125%");
+        assert_eq!(c.icon_size, 52.0, "changing capsule size must not rewrite the classic icon size");
+        assert!(apply(&mut c, Key::CapsuleScale, 0.1));
+        assert_eq!(c.capsule_scale, config::CAPSULE_SCALE.0);
+        assert!(apply(&mut c, Key::CapsuleScale, 3.0));
+        assert_eq!(c.capsule_scale, config::CAPSULE_SCALE.1);
+        assert!(!apply(&mut c, Key::CapsuleScale, 3.0));
+
+        let capsule_groups = pane_groups(0, &Config::default());
+        assert!(capsule_groups[0].1.iter().any(|r| matches!(r, Row::Slider(Key::CapsuleScale, ..))));
+        let mut classic = Config::default();
+        classic.dock_style = "classic".into();
+        let classic_groups = pane_groups(0, &classic);
+        assert!(classic_groups[0].1.iter().any(|r| matches!(r, Row::Slider(Key::IconSize, ..))));
+    }
+
+    #[test]
+    fn open_at_login_switch_lives_outside_config_and_reset_all() {
+        let g = pane_groups(5, &Config::default());
+        assert!(g[0].1.iter().any(|r| matches!(r, Row::Switch(Key::OpenAtLogin, "Open WinOriel at Login"))));
+        let mut s = Settings::new(&Config::default());
+        assert_eq!(value_of(&s.cfg, Key::OpenAtLogin), 0.0);
+        s.set(Key::OpenAtLogin, 1.0, true);
+        assert!(s.value(Key::OpenAtLogin) >= 0.5);
+        s.set(Key::OpenAtLogin, 0.0, true);
+        assert!(s.value(Key::OpenAtLogin) < 0.5);
+        assert!(defaults_differing(&s.cfg).is_empty(), "Run-key state must not be written into Config or Reset to Defaults");
     }
 
     #[test]

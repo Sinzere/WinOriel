@@ -13,6 +13,8 @@ pub struct Config {
     pub dock_position: String,
     /// Dock style: "capsule" (the compact capsule taskbar, the default) or "classic" (the macOS dock).
     pub dock_style: String,
+    /// Uniform scale of the capsule taskbar (height, icons, text and gaps); 1.0 keeps the original 38 DIP size.
+    pub capsule_scale: f64,
     pub hide_taskbar: bool,
     pub menu_bar: bool,
     pub genie: bool,
@@ -122,6 +124,7 @@ pub struct Config {
 
 /// Allowed ranges (min, max) of the numeric settings.
 pub const ICON_SIZE: (f64, f64) = (16.0, 128.0);
+pub const CAPSULE_SCALE: (f64, f64) = (0.75, 1.5);
 pub const MAGNIFY: (f64, f64) = (1.0, 3.0);
 pub const GENIE_MS: (f64, f64) = (150.0, 1500.0);
 pub const HIDE_DELAY_MS: (f64, f64) = (0.0, 2000.0);
@@ -326,6 +329,7 @@ impl Default for Config {
             dock_gap: 6.0,
             dock_position: "bottom".into(),
             dock_style: "capsule".into(),
+            capsule_scale: 1.0,
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
@@ -516,15 +520,19 @@ impl Config {
         if let Some(x) = v.remove("DockGap").and_then(|x| x.as_f64()) {
             c.dock_gap = x.clamp(DOCK_GAP.0, DOCK_GAP.1);
         }
+        if let Some(x) = v.remove("CapsuleScale").and_then(|x| x.as_f64()) {
+            if x.is_finite() {
+                c.capsule_scale = x.clamp(CAPSULE_SCALE.0, CAPSULE_SCALE.1);
+            }
+        }
         c.extra = v;
         // docks set up before the Apps item existed get it once, after Finder (File Explorer) as on macOS;
-        // removed later, it stays removed
+        // removed later, it stays removed. Pure parse: Config::load persists the marker when needed.
         if !c.extra.contains_key("AppsInDock") {
             if !c.pinned.iter().any(|p| p == APPS_ITEM) {
                 c.pinned.insert(c.pinned.len().min(1), APPS_ITEM.into());
             }
             c.extra.insert("AppsInDock".into(), Value::Bool(true));
-            c.save();
         }
         Some(c)
     }
@@ -609,6 +617,7 @@ impl Config {
         m.insert("DockGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("DockStyle".into(), json!(self.dock_style));
+        m.insert("CapsuleScale".into(), json!(self.capsule_scale));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
         Value::Object(m)
     }

@@ -236,26 +236,52 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
     out
 }
 
-fn item_width(item: &Item, dpi: f64) -> f64 {
+/// Guard against invalid scale values from untrusted callers (config is already clamped).
+pub fn norm_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+pub fn capsule_height(scale: f64) -> f64 {
+    CAPSULE_HEIGHT * norm_scale(scale)
+}
+
+pub fn capsule_icon(scale: f64) -> f64 {
+    CAPSULE_ICON * norm_scale(scale)
+}
+
+pub fn icon_gap(scale: f64) -> f64 {
+    CAPSULE_ICON_GAP * norm_scale(scale)
+}
+
+pub fn apps_pad(scale: f64) -> f64 {
+    APPS_CAPSULE_PAD * norm_scale(scale)
+}
+
+pub fn capsule_gap(scale: f64) -> f64 {
+    CAPSULE_GAP * norm_scale(scale)
+}
+
+fn item_width(item: &Item, dpi: f64, scale: f64) -> f64 {
+    let s = norm_scale(scale);
     match item.icon {
         IconKind::Cpu | IconKind::Memory => {
-            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
-            ICON_SIZE + ICON_GAP + item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum::<f64>()
+            let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+            (ICON_SIZE + ICON_GAP) * s + item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum::<f64>()
         }
         IconKind::Battery => {
-            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+            let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
             let text = item.texts.first().map(String::as_str).unwrap_or("");
-            if text.is_empty() { BATTERY_W } else { BATTERY_W + ICON_GAP + text_width_dip(text, f, dpi) }
+            if text.is_empty() { BATTERY_W * s } else { (BATTERY_W + ICON_GAP) * s + text_width_dip(text, f, dpi) }
         }
         IconKind::Tray => {
-            let f = glyph_font(11.0, dpi);
+            let f = glyph_font(11.0 * s, dpi);
             item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
         }
         IconKind::Ime => {
             if item.ime_icon.is_some() {
-                ICON_SIZE
+                ICON_SIZE * s
             } else {
-                let f = font(TEXT_SIZE, 500, dpi);
+                let f = font(TEXT_SIZE * s, 500, dpi);
                 if item.disabled {
                     text_width_dip("中", f, dpi)
                 } else {
@@ -264,102 +290,102 @@ fn item_width(item: &Item, dpi: f64) -> f64 {
             }
         }
         IconKind::Apps | IconKind::Search => {
-            let f = glyph_font(GLYPH_PX, dpi);
+            let f = glyph_font(GLYPH_PX * s, dpi);
             item.texts.iter().map(|t| text_width_dip(t, f, dpi)).sum()
         }
         IconKind::Ai => {
-            let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+            let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
             let text = item.texts.first().map(String::as_str).unwrap_or("");
-            if text.is_empty() { 14.0 } else { 14.0 + 5.0 + text_width_dip(text, f, dpi) }
+            if text.is_empty() { 14.0 * s } else { 19.0 * s + text_width_dip(text, f, dpi) }
         }
-        IconKind::Wifi => 17.0,
-        IconKind::Cc => 17.0,
+        IconKind::Wifi => 17.0 * s,
+        IconKind::Cc => 17.0 * s,
         IconKind::Clock => {
-            let f = font(TEXT_SIZE, CLOCK_WEIGHT, dpi);
+            let f = font(TEXT_SIZE * s, CLOCK_WEIGHT, dpi);
             let mut w = 0.0;
             if let Some(date) = item.texts.first() {
                 w += text_width_dip(date, f, dpi);
             }
             if let Some(time) = item.texts.get(1) {
-                w += CLOCK_GAP + text_width_dip(time, f, dpi);
+                w += CLOCK_GAP * s + text_width_dip(time, f, dpi);
             }
             w
         }
     }
 }
 
-fn content_width(items: &[Item], dpi: f64) -> f64 {
-    let mut w = 2.0 * SIDE_PAD;
+fn content_width(items: &[Item], dpi: f64, scale: f64) -> f64 {
+    let s = norm_scale(scale);
+    let mut w = 2.0 * SIDE_PAD * s;
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            w += SEG_GAP;
+            w += SEG_GAP * s;
         }
-        w += item_width(item, dpi);
+        w += item_width(item, dpi, s);
     }
     w
 }
 
 /// Width of the computer resource capsule in DIPs for `stats`; zero when neither CPU nor memory is available.
-pub fn resource_width(stats: &SystemStats, dpi: f64) -> f64 {
+pub fn resource_width(stats: &SystemStats, dpi: f64, scale: f64) -> f64 {
     let dpi = dpi.max(0.5);
-    let list = resource_items(stats);
-    if list.is_empty() {
-        return 0.0;
-    }
-    content_width(&list, dpi).max(CAPSULE_HEIGHT)
+    content_width(&resource_items(stats), dpi, scale).max(capsule_height(scale))
 }
 
 /// Width of the device status capsule in DIPs for `stats`.
-pub fn status_width(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64) -> f64 {
+pub fn status_width(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64, scale: f64) -> f64 {
     let dpi = dpi.max(0.5);
-    content_width(&items(stats, opts, net), dpi).max(CAPSULE_HEIGHT)
+    content_width(&items(stats, opts, net), dpi, scale).max(capsule_height(scale))
 }
 
 /// Target item rectangles `(slot, left, width)` for every item in the status capsule, in capsule-local DIPs.
-pub fn status_item_boxes(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64) -> Vec<(Option<StatusSlot>, f64, f64)> {
+pub fn status_item_boxes(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64, scale: f64) -> Vec<(Option<StatusSlot>, f64, f64)> {
     let dpi = dpi.max(0.5);
+    let s = norm_scale(scale);
     let mut out = Vec::new();
-    let mut cx = SIDE_PAD;
+    let mut cx = SIDE_PAD * s;
     for item in items(stats, opts, net) {
-        let w = item_width(&item, dpi);
+        let w = item_width(&item, dpi, s);
         out.push((item.slot, cx, w));
-        cx += w + SEG_GAP;
+        cx += w + SEG_GAP * s;
     }
     out
 }
 
 /// Target `(left, width)` of each resource capsule item, in capsule-local DIPs.
-pub fn resource_item_boxes(stats: &SystemStats, dpi: f64) -> Vec<(f64, f64)> {
+pub fn resource_item_boxes(stats: &SystemStats, dpi: f64, scale: f64) -> Vec<(f64, f64)> {
     let dpi = dpi.max(0.5);
     let mut out = Vec::new();
-    let mut cx = SIDE_PAD;
+    let mut cx = SIDE_PAD * norm_scale(scale);
     for item in resource_items(stats) {
-        let w = item_width(&item, dpi);
+        let w = item_width(&item, dpi, scale);
         out.push((cx, w));
-        cx += w + SEG_GAP;
+        cx += w + SEG_GAP * norm_scale(scale);
     }
     out
 }
 
 /// Hit test over the (possibly animated) status item boxes currently on screen, so a click hits the drawn icon.
-pub fn slot_at_in_boxes(boxes: &[(Option<StatusSlot>, f64, f64)], local_x: f64) -> Option<StatusSlot> {
+pub fn slot_at_in_boxes(boxes: &[(Option<StatusSlot>, f64, f64)], local_x: f64, scale: f64) -> Option<StatusSlot> {
+    let pad = SLOT_PAD * norm_scale(scale);
     boxes
         .iter()
-        .filter_map(|(s, x, w)| s.map(|slot| (slot, *x - SLOT_PAD, *w + SLOT_PAD * 2.0)))
+        .filter_map(|(s, x, w)| s.map(|slot| (slot, *x - pad, *w + pad * 2.0)))
         .find(|(_, x, w)| local_x >= *x && local_x < *x + *w)
         .map(|(slot, _, _)| slot)
 }
 
 /// Right edge (plus slot padding) of a slot's animated box, matching flyout anchoring under that slot.
-pub fn slot_right_in_boxes(boxes: &[(Option<StatusSlot>, f64, f64)], want: StatusSlot) -> Option<f64> {
-    boxes.iter().find(|(s, _, _)| *s == Some(want)).map(|(_, x, w)| x + w + SLOT_PAD)
+pub fn slot_right_in_boxes(boxes: &[(Option<StatusSlot>, f64, f64)], want: StatusSlot, scale: f64) -> Option<f64> {
+    boxes.iter().find(|(s, _, _)| *s == Some(want)).map(|(_, x, w)| x + w + SLOT_PAD * norm_scale(scale))
 }
 
 /// Clickable slot rectangles in capsule-local DIPs: (slot, left, width).
-pub fn status_slots(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64) -> Vec<(StatusSlot, f64, f64)> {
-    status_item_boxes(stats, opts, net, dpi)
+pub fn status_slots(stats: &SystemStats, opts: &StatusOptions, net: Net, dpi: f64, scale: f64) -> Vec<(StatusSlot, f64, f64)> {
+    let pad = SLOT_PAD * norm_scale(scale);
+    status_item_boxes(stats, opts, net, dpi, scale)
         .into_iter()
-        .filter_map(|(s, x, w)| s.map(|s| (s, x - SLOT_PAD, w + SLOT_PAD * 2.0)))
+        .filter_map(|(s, x, w)| s.map(|s| (s, x - pad, w + pad * 2.0)))
         .collect()
 }
 
@@ -433,16 +459,37 @@ fn load_ime_icon(icon: &InputIcon, px: u32) -> Option<Pixmap> {
     image
 }
 
-fn draw_ime_icon(pm: &mut PixmapMut, origin: Transform, left: f32, cy: f32, icon: &InputIcon, dpi: f64) {
-    let px = (ICON_SIZE * dpi).round().max(1.0) as u32;
+fn draw_ime_icon(pm: &mut PixmapMut, origin: Transform, left: f32, cy: f32, icon: &InputIcon, dpi: f64, scale: f64) {
+    let edge = ICON_SIZE * norm_scale(scale);
+    let px = (edge * dpi).round().max(1.0) as u32;
     let Some(pix) = ime_icon_pixmap(icon, px) else { return };
-    let top = cy - (ICON_SIZE / 2.0) as f32;
+    let top = cy - (edge / 2.0) as f32;
     let tf = origin.pre_translate(left, top).pre_scale(1.0 / dpi as f32, 1.0 / dpi as f32);
     let pp = PixmapPaint { opacity: VALUE_ALPHA, quality: FilterQuality::Bilinear, ..Default::default() };
     pm.draw_pixmap(0, 0, pix.as_ref().as_ref(), &pp, tf, None);
 }
 
-fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item, net: Net) {
+#[derive(Clone, Copy)]
+struct IconScale {
+    sc: f32,
+    glyph_px: u32,
+}
+
+impl IconScale {
+    fn new(scale: f64, dpi: f64) -> Self {
+        let s = norm_scale(scale);
+        Self { sc: s as f32, glyph_px: (30.0 * s * dpi).round().max(1.0) as u32 }
+    }
+}
+
+fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item, net: Net, is: IconScale) {
+    // Draw all shapes in base (unscaled) offsets from the slot's left-center; the transform applies `scale` to both
+    // geometry and stroke widths, so the vector details never drift from their 1.0 layout.
+    let glyph_px = is.glyph_px;
+    let sc = is.sc;
+    let tf = tf.pre_translate(left, cy).pre_scale(sc, sc);
+    let left = 0.0f32;
+    let cy = 0.0f32;
     let cx = left + (ICON_SIZE / 2.0) as f32;
     let top = cy - (ICON_SIZE / 2.0) as f32;
     let white = Color::from_rgba8(255, 255, 255, 246);
@@ -522,8 +569,8 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
                 draw_ai_ring(pm, tf, left + 7.0, cy, 6.0, pct, live);
             }
         }
-        IconKind::Wifi => draw_net(pm, tf, left, cy, net),
-        IconKind::Cc => draw_gear(pm, tf, left, cy),
+        IconKind::Wifi => draw_net(pm, tf, left, cy, net, glyph_px),
+        IconKind::Cc => draw_gear(pm, tf, left, cy, glyph_px),
         IconKind::Tray | IconKind::Ime | IconKind::Apps | IconKind::Search => {}
     }
 }
@@ -555,27 +602,27 @@ fn draw_ai_ring(pm: &mut PixmapMut, tf: Transform, cx: f32, cy: f32, r: f32, pct
     }
 }
 
-fn draw_net(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, net: Net) {
+fn draw_net(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, net: Net, glyph_px: u32) {
     let (w, h) = (17.0, 12.5);
     let y = cy - h / 2.0;
     match net {
-        Net::Wired => draw_glyph_shape(pm, tf, "\u{E839}", left, cy),
+        Net::Wired => draw_glyph_shape(pm, tf, "\u{E839}", left, cy, glyph_px),
         Net::Wifi(b) => draw_wifi(pm, tf, left, y, w, h, b, false),
         Net::WifiLimited => {
             draw_wifi(pm, tf, left, y, w, h, 0, true);
             draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
         }
         Net::WiredLimited => {
-            draw_glyph_shape(pm, tf, "\u{E839}", left, cy);
+            draw_glyph_shape(pm, tf, "\u{E839}", left, cy, glyph_px);
             draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
         }
         Net::Off => draw_wifi_slashed(pm, tf, left, y, w, h),
     }
 }
 
-fn draw_glyph_shape(pm: &mut PixmapMut, tf: Transform, ch: &str, x: f32, cy: f32) {
-    // The glyph is rasterized at a nominal 15 DIP and drawn through the DIP transform directly.
-    let Some(pix) = gfx::smooth_text(ch, Font { face: gfx::ICONS, px: 30, weight: 400 }) else { return };
+fn draw_glyph_shape(pm: &mut PixmapMut, tf: Transform, ch: &str, x: f32, cy: f32, glyph_px: u32) {
+    // Rasterized at the scaled physical pixel size and drawn through the base-DIP transform so it stays crisp.
+    let Some(pix) = gfx::smooth_text(ch, Font { face: gfx::ICONS, px: glyph_px as i32, weight: 400 }) else { return };
     let s = 15.0 / pix.height() as f32;
     pm.draw_pixmap(0, 0, pix.as_ref(), &PixmapPaint::default(), tf.pre_translate(x, cy - 7.5).pre_scale(s, s), None);
 }
@@ -631,11 +678,12 @@ fn draw_bang(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, h: f32) {
     }
 }
 
-fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32) {
+fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32, scale: f64) {
     // Soft "temporarily disabled" cross drawn with round vector strokes so it is crisp at any DPI.
-    let st = Stroke { width: 1.6, line_cap: LineCap::Round, ..Default::default() };
+    let s = norm_scale(scale) as f32;
+    let st = Stroke { width: 1.6 * s, line_cap: LineCap::Round, ..Default::default() };
     let col = Color::from_rgba8(255, 255, 255, 0xA8);
-    let r = 4.6f32;
+    let r = 4.6 * s;
     for (x0, y0, x1, y1) in [(cx - r, cy - r, cx + r, cy + r), (cx - r, cy + r, cx + r, cy - r)] {
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
@@ -646,9 +694,9 @@ fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32) 
     }
 }
 
-fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32) {
+fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32, glyph_px: u32) {
     // Segoe Fluent Icons gear centred in the 17 DIP slot (same visual size as neighbouring icons).
-    let Some(pix) = gfx::smooth_text("\u{E713}", Font { face: gfx::ICONS, px: 30, weight: 400 }) else { return };
+    let Some(pix) = gfx::smooth_text("\u{E713}", Font { face: gfx::ICONS, px: glyph_px as i32, weight: 400 }) else { return };
     let s = 15.0 / pix.height() as f32;
     let w = pix.width() as f32 * s;
     let gx = x + (17.0 - w) / 2.0;
@@ -681,13 +729,15 @@ pub struct StatusCapsulePaint<'a> {
     pub opts: &'a StatusOptions,
     pub net: Net,
     pub dpi: f64,
+    pub scale: f64,
     pub hover: Option<StatusSlot>,
     pub pos: &'a [(f64, f64)],
 }
 
-pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleRect, stats: &SystemStats, dpi: f64, pos: &[(f64, f64)]) {
+pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleRect, stats: &SystemStats, dpi: f64, pos: &[(f64, f64)], scale: f64) {
     let CapsuleRect { x, y, w: pill_w, h } = rect;
     let dpi = dpi.max(0.5);
+    let s = norm_scale(scale);
     let list = resource_items(stats);
     if list.is_empty() {
         return;
@@ -700,15 +750,16 @@ pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleR
     let boxes: &[(f64, f64)] = if pos.len() == list.len() {
         pos
     } else {
-        fallback = resource_item_boxes(stats, dpi);
+        fallback = resource_item_boxes(stats, dpi, s);
         &fallback
     };
+    let is = IconScale::new(s, dpi);
     for (i, item) in list.iter().enumerate() {
         let (cx, _w) = boxes[i];
-        draw_icon(pm, origin, cx as f32, cy, item, Net::Off);
-        let tx = cx + ICON_SIZE + ICON_GAP;
-        let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+        draw_icon(pm, origin, cx as f32, cy, item, Net::Off, is);
+        let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
         for text in &item.texts {
+            let tx = cx + (ICON_SIZE + ICON_GAP) * s;
             draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
         }
     }
@@ -716,9 +767,9 @@ pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleR
 
 /// Paint the device status capsule with the given pill rect and currently displayed (animated) item positions.
 pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsulePaint<'_>) {
-    let StatusCapsulePaint { rect: CapsuleRect { x, y, w: pill_w, h }, stats, opts, net: nets, dpi, hover, pos } = *p;
-    let (x, y, pill_w, h) = (x, y, pill_w, h);
+    let StatusCapsulePaint { rect: CapsuleRect { x, y, w: pill_w, h }, stats, opts, net: nets, dpi, scale, hover, pos } = *p;
     let dpi = dpi.max(0.5);
+    let s = norm_scale(scale);
     draw_capsule(pm, base, x, y, pill_w, h);
 
     let list = items(stats, opts, nets);
@@ -729,15 +780,17 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
     let boxes: &[(f64, f64)] = if pos.len() == list.len() {
         pos
     } else {
-        fallback = status_item_boxes(stats, opts, nets, dpi).into_iter().map(|(_, ix, iw)| (ix, iw)).collect::<Vec<_>>();
+        fallback = status_item_boxes(stats, opts, nets, dpi, s).into_iter().map(|(_, ix, iw)| (ix, iw)).collect::<Vec<_>>();
         &fallback
     };
 
+    let is = IconScale::new(s, dpi);
     for (i, item) in list.iter().enumerate() {
         let (cx, w) = boxes[i];
         if let Some(slot) = item.slot {
             if hover == Some(slot) {
-                if let Some(pill) = gfx::rrect((cx - SLOT_PAD) as f32, cy - 15.0, (w + SLOT_PAD * 2.0) as f32, 30.0, 8.0) {
+                let pad = (SLOT_PAD * s) as f32;
+                if let Some(pill) = gfx::rrect((cx as f32) - pad, cy - (15.0 * s) as f32, (w as f32) + pad * 2.0, (30.0 * s) as f32, (8.0 * s) as f32) {
                     fill(pm, &pill, origin, Color::from_rgba8(255, 255, 255, 0x26));
                 }
             }
@@ -745,55 +798,55 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
         let x_dip = cx as f32;
         match item.icon {
             IconKind::Cpu | IconKind::Memory => {
-                draw_icon(pm, origin, x_dip, cy, item, nets);
-                let tx = cx + ICON_SIZE + ICON_GAP;
-                let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
+                draw_icon(pm, origin, x_dip, cy, item, nets, is);
+                let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
                 for text in &item.texts {
+                    let tx = cx + (ICON_SIZE + ICON_GAP) * s;
                     draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
                 }
             }
             IconKind::Battery => {
-                draw_icon(pm, origin, x_dip, cy, item, nets);
+                draw_icon(pm, origin, x_dip, cy, item, nets, is);
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 if !text.is_empty() {
-                    let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
-                    draw_text(pm, origin, text, f, cx + BATTERY_W + ICON_GAP, cy, dpi32, VALUE_ALPHA);
+                    let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+                    draw_text(pm, origin, text, f, cx + (BATTERY_W + ICON_GAP) * s, cy, dpi32, VALUE_ALPHA);
                 }
             }
             IconKind::Clock => {
-                let f = font(TEXT_SIZE, CLOCK_WEIGHT, dpi);
+                let f = font(TEXT_SIZE * s, CLOCK_WEIGHT, dpi);
                 let date = item.texts.first().map(String::as_str).unwrap_or("");
                 draw_text(pm, origin, date, f, cx, cy, dpi32, CLOCK_DATE_ALPHA);
                 let time = item.texts.get(1).map(String::as_str).unwrap_or("");
-                let tx = cx + text_width_dip(date, f, dpi) + CLOCK_GAP;
+                let tx = cx + text_width_dip(date, f, dpi) + CLOCK_GAP * s;
                 draw_text(pm, origin, time, f, tx, cy, dpi32, CLOCK_TIME_ALPHA);
             }
             IconKind::Tray | IconKind::Apps | IconKind::Search => {
-                let f = glyph_font(if item.icon == IconKind::Tray { 11.0 } else { GLYPH_PX }, dpi);
+                let f = glyph_font(if item.icon == IconKind::Tray { 11.0 } else { GLYPH_PX } * s, dpi);
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
             }
             IconKind::Ime => {
                 if item.disabled {
-                    draw_disabled_cross(pm, origin, (cx + w / 2.0) as f32, cy);
+                    draw_disabled_cross(pm, origin, (cx + w / 2.0) as f32, cy, s);
                 } else if let Some(icon) = &item.ime_icon {
-                    draw_ime_icon(pm, origin, cx as f32, cy, icon, dpi);
+                    draw_ime_icon(pm, origin, cx as f32, cy, icon, dpi, s);
                 } else {
-                    let f = font(TEXT_SIZE, 500, dpi);
+                    let f = font(TEXT_SIZE * s, 500, dpi);
                     let text = item.texts.first().map(String::as_str).unwrap_or("");
                     draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
                 }
             }
             IconKind::Ai => {
-                draw_icon(pm, origin, x_dip, cy, item, nets);
+                draw_icon(pm, origin, x_dip, cy, item, nets, is);
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 if !text.is_empty() {
-                    let f = font(TEXT_SIZE, VALUE_WEIGHT, dpi);
-                    draw_text(pm, origin, text, f, cx + 14.0 + 5.0, cy, dpi32, VALUE_ALPHA);
+                    let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+                    draw_text(pm, origin, text, f, cx + 19.0 * s, cy, dpi32, VALUE_ALPHA);
                 }
             }
             IconKind::Wifi | IconKind::Cc => {
-                draw_icon(pm, origin, x_dip, cy, item, nets);
+                draw_icon(pm, origin, x_dip, cy, item, nets, is);
             }
         }
     }
@@ -823,26 +876,26 @@ mod tests {
     #[test]
     fn resource_width_grows_when_cpu_and_memory_appear() {
         let mut s = clock_stats();
-        assert_eq!(resource_width(&s, 1.0), 0.0);
+        assert_eq!(resource_width(&s, 1.0, 1.0), 0.0);
         s.cpu_percent = Some(37.0);
-        let with_cpu = resource_width(&s, 1.0);
+        let with_cpu = resource_width(&s, 1.0, 1.0);
         assert!(with_cpu >= CAPSULE_HEIGHT);
         s.mem_percent = Some(52.0);
         s.mem_used_gb = Some(8.2);
-        let with_mem = resource_width(&s, 1.0);
+        let with_mem = resource_width(&s, 1.0, 1.0);
         assert!(with_mem > with_cpu);
-        assert!(status_width(&s, &default_opts(), Net::Off, 1.0) == status_width(&clock_stats(), &default_opts(), Net::Off, 1.0));
+        assert!(status_width(&s, &default_opts(), Net::Off, 1.0, 1.0) == status_width(&clock_stats(), &default_opts(), Net::Off, 1.0, 1.0));
     }
 
     #[test]
     fn status_width_grows_as_device_segments_appear() {
         let s = clock_stats();
-        let clock_only = status_width(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let clock_only = status_width(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0, 1.0);
         let mut with_battery_stats = s.clone();
         with_battery_stats.battery = Some(BatteryStatus { percent: 80, plugged_in: false, charging: false });
-        let with_battery = status_width(&with_battery_stats, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let with_battery = status_width(&with_battery_stats, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0, 1.0);
         assert!(with_battery > clock_only);
-        let no_tray = status_width(&with_battery_stats, &StatusOptions::default(), Net::Off, 1.0);
+        let no_tray = status_width(&with_battery_stats, &StatusOptions::default(), Net::Off, 1.0, 1.0);
         assert!(with_battery > no_tray);
     }
 
@@ -850,7 +903,7 @@ mod tests {
     fn status_width_is_never_smaller_than_the_capsule_height() {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             let s = clock_stats();
-            assert!(status_width(&s, &default_opts(), Net::Off, dpi) >= CAPSULE_HEIGHT);
+            assert!(status_width(&s, &default_opts(), Net::Off, dpi, 1.0) >= CAPSULE_HEIGHT);
         }
     }
 
@@ -860,7 +913,7 @@ mod tests {
         let mut b = clock_stats();
         a.battery = Some(BatteryStatus { percent: 55, plugged_in: true, charging: false });
         b.battery = Some(BatteryStatus { percent: 55, plugged_in: true, charging: true });
-        assert_eq!(status_width(&a, &default_opts(), Net::Off, 1.0), status_width(&b, &default_opts(), Net::Off, 1.0));
+        assert_eq!(status_width(&a, &default_opts(), Net::Off, 1.0, 1.0), status_width(&b, &default_opts(), Net::Off, 1.0, 1.0));
     }
 
     #[test]
@@ -891,14 +944,14 @@ mod tests {
         let mut s = clock_stats();
         s.battery = Some(BatteryStatus { percent: 80, plugged_in: false, charging: false });
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
-        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let slots = status_slots(&s, &opts, Net::Off, 1.0, 1.0);
         let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
         assert_eq!(kinds, vec![
             StatusSlot::Tray, StatusSlot::ImeMode, StatusSlot::KeyboardLayout, StatusSlot::Battery, StatusSlot::Wifi, StatusSlot::Apps,
             StatusSlot::Search, StatusSlot::ControlCenter, StatusSlot::Calendar,
         ]);
         for (_, x, w) in &slots {
-            assert!(*x >= 0.0 && *x + *w <= status_width(&s, &opts, Net::Off, 1.0) + 0.01);
+            assert!(*x >= 0.0 && *x + *w <= status_width(&s, &opts, Net::Off, 1.0, 1.0) + 0.01);
         }
     }
 
@@ -906,11 +959,11 @@ mod tests {
     fn third_party_ime_icon_uses_icon_width_and_slot() {
         let mut s = clock_stats();
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
-        let text_w = status_width(&s, &opts, Net::Off, 1.0);
+        let text_w = status_width(&s, &opts, Net::Off, 1.0, 1.0);
         s.input_method.icon = Some(crate::system_stats::InputIcon { file: "x.dll".into(), index: 0 });
-        let icon_w = status_width(&s, &opts, Net::Off, 1.0);
+        let icon_w = status_width(&s, &opts, Net::Off, 1.0, 1.0);
         assert!(icon_w > text_w);
-        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let slots = status_slots(&s, &opts, Net::Off, 1.0, 1.0);
         let layout = slots.iter().find(|(slot, _, _)| *slot == StatusSlot::KeyboardLayout).copied().unwrap();
         assert!(layout.2 >= ICON_SIZE);
     }
@@ -919,16 +972,16 @@ mod tests {
     fn input_method_buttons_toggle_mode_and_switch_layout() {
         let s = clock_stats();
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
-        let slots = status_slots(&s, &opts, Net::Off, 1.0);
+        let slots = status_slots(&s, &opts, Net::Off, 1.0, 1.0);
         let pos = |slot| slots.iter().find(|(k, _, _)| *k == slot).map(|(_, x, w)| (*x, *w)).unwrap();
         let tray = pos(StatusSlot::Tray);
         let mode = pos(StatusSlot::ImeMode);
         let layout = pos(StatusSlot::KeyboardLayout);
         assert!(mode.0 >= tray.0 + tray.1, "mode toggle must be right of the tray button");
         assert!(layout.0 >= mode.0 + mode.1, "layout button must be right of the mode toggle");
-        let boxes = status_item_boxes(&s, &opts, Net::Off, 1.0);
-        let hit_mode = slot_at_in_boxes(&boxes, mode.0 + mode.1 / 2.0);
-        let hit_layout = slot_at_in_boxes(&boxes, layout.0 + layout.1 / 2.0);
+        let boxes = status_item_boxes(&s, &opts, Net::Off, 1.0, 1.0);
+        let hit_mode = slot_at_in_boxes(&boxes, mode.0 + mode.1 / 2.0, 1.0);
+        let hit_layout = slot_at_in_boxes(&boxes, layout.0 + layout.1 / 2.0, 1.0);
         assert_eq!(hit_mode, Some(StatusSlot::ImeMode));
         assert_eq!(hit_mode.unwrap().action(), StatusAction::ToggleImeMode);
         assert_eq!(hit_layout, Some(StatusSlot::KeyboardLayout));
@@ -942,16 +995,16 @@ mod tests {
     fn english_layout_shows_disabled_cross_and_keeps_layout_button() {
         let mut s = clock_stats();
         s.input_method = crate::system_stats::input_method_from(0x0409, None);
-        let slots = status_slots(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let slots = status_slots(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0, 1.0);
         let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
         assert_eq!(kinds.first(), Some(&StatusSlot::Tray));
         assert!(kinds.contains(&StatusSlot::ImeMode));
         assert!(kinds.contains(&StatusSlot::KeyboardLayout));
-        let boxes = status_item_boxes(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0);
+        let boxes = status_item_boxes(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off, 1.0, 1.0);
         let off_ime = items(&s, &StatusOptions { tray: true, ai: false, battery_pct: true }, Net::Off).into_iter().find(|it| it.slot == Some(StatusSlot::ImeMode)).unwrap();
         assert!(off_ime.disabled);
         let (ix, iw) = off_boxes_ime(&boxes);
-        assert_eq!(slot_at_in_boxes(&boxes, ix + iw / 2.0), Some(StatusSlot::ImeMode));
+        assert_eq!(slot_at_in_boxes(&boxes, ix + iw / 2.0, 1.0), Some(StatusSlot::ImeMode));
     }
 
     fn off_boxes_ime(boxes: &[(Option<StatusSlot>, f64, f64)]) -> (f64, f64) {
@@ -962,9 +1015,9 @@ mod tests {
     fn input_method_text_changes_slot_width() {
         let mut s = clock_stats();
         s.input_method.layout = "ENG".into();
-        let wide = status_width(&s, &default_opts(), Net::Off, 1.0);
+        let wide = status_width(&s, &default_opts(), Net::Off, 1.0, 1.0);
         s.input_method.layout = "拼".into();
-        let narrow = status_width(&s, &default_opts(), Net::Off, 1.0);
+        let narrow = status_width(&s, &default_opts(), Net::Off, 1.0, 1.0);
         assert!(wide > narrow);
     }
 
@@ -1003,21 +1056,22 @@ mod tests {
             input_method: crate::system_stats::InputMethod { mode: Some("中".into()), layout: "拼".into(), lang: 0x0804, conversion: Some(1), icon: None },
         };
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
-        let rw = resource_width(&s, dpi);
-        let w = status_width(&s, &opts, Net::Wifi(3), dpi);
+        let rw = resource_width(&s, dpi, 1.0);
+        let w = status_width(&s, &opts, Net::Wifi(3), dpi, 1.0);
         let pad = 12.0;
         let total = rw + CAPSULE_GAP + w;
         let (pw, ph) = (((total + pad * 2.0) * dpi).round() as u32, ((CAPSULE_HEIGHT + pad * 2.0) * dpi).round() as u32);
         let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
         pm.fill(Color::from_rgba8(96, 86, 72, 255));
         let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(pad as f32, pad as f32);
-        draw_resource_capsule(&mut pm.as_mut(), base, CapsuleRect { x: 0.0, y: 0.0, w: rw as f32, h: CAPSULE_HEIGHT as f32 }, &s, dpi, &[]);
+        draw_resource_capsule(&mut pm.as_mut(), base, CapsuleRect { x: 0.0, y: 0.0, w: rw as f32, h: CAPSULE_HEIGHT as f32 }, &s, dpi, &[], 1.0);
         let paint = StatusCapsulePaint {
             rect: CapsuleRect { x: (rw + CAPSULE_GAP) as f32, y: 0.0, w: w as f32, h: CAPSULE_HEIGHT as f32 },
             stats: &s,
             opts: &opts,
             net: Net::Wifi(3),
             dpi,
+            scale: 1.0,
             hover: Some(StatusSlot::Battery),
             pos: &[],
         };
@@ -1030,14 +1084,14 @@ mod tests {
         let mut s = clock_stats();
         s.cpu_percent = Some(5.0);
         let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
-        let boxes = status_item_boxes(&s, &opts, Net::Off, 1.0);
+        let boxes = status_item_boxes(&s, &opts, Net::Off, 1.0, 1.0);
         // Mid-animation positions shifted right by 12 DIP: hit test must follow the drawn boxes, not target stats.
         let shifted: Vec<_> = boxes.iter().map(|(slot, x, w)| (*slot, x + 12.0, *w)).collect();
         let wifi_edge = boxes.iter().find(|(sl, _, _)| *sl == Some(StatusSlot::Wifi)).map(|(_, x, _)| x - SLOT_PAD).unwrap();
-        assert_ne!(slot_at_in_boxes(&boxes, wifi_edge), slot_at_in_boxes(&shifted, wifi_edge));
-        assert_eq!(slot_at_in_boxes(&shifted, wifi_edge + 12.0), Some(StatusSlot::Wifi));
-        let target_right = slot_right_in_boxes(&boxes, StatusSlot::Calendar).unwrap();
-        assert_eq!(slot_right_in_boxes(&shifted, StatusSlot::Calendar), Some(target_right + 12.0));
+        assert_ne!(slot_at_in_boxes(&boxes, wifi_edge, 1.0), slot_at_in_boxes(&shifted, wifi_edge, 1.0));
+        assert_eq!(slot_at_in_boxes(&shifted, wifi_edge + 12.0, 1.0), Some(StatusSlot::Wifi));
+        let target_right = slot_right_in_boxes(&boxes, StatusSlot::Calendar, 1.0).unwrap();
+        assert_eq!(slot_right_in_boxes(&shifted, StatusSlot::Calendar, 1.0), Some(target_right + 12.0));
     }
 
     #[test]
@@ -1047,18 +1101,63 @@ mod tests {
         on.input_method.mode = Some("中".into());
         let mut off = on.clone();
         off.input_method.mode = None;
-        assert_eq!(status_width(&on, &opts, Net::Off, 1.0), status_width(&off, &opts, Net::Off, 1.0));
-        let on_boxes = status_item_boxes(&on, &opts, Net::Off, 1.0);
-        let off_boxes = status_item_boxes(&off, &opts, Net::Off, 1.0);
+        assert_eq!(status_width(&on, &opts, Net::Off, 1.0, 1.0), status_width(&off, &opts, Net::Off, 1.0, 1.0));
+        let on_boxes = status_item_boxes(&on, &opts, Net::Off, 1.0, 1.0);
+        let off_boxes = status_item_boxes(&off, &opts, Net::Off, 1.0, 1.0);
         assert_eq!(on_boxes.len(), off_boxes.len());
-        assert_eq!(slot_right_in_boxes(&on_boxes, StatusSlot::KeyboardLayout), slot_right_in_boxes(&off_boxes, StatusSlot::KeyboardLayout));
+        assert_eq!(slot_right_in_boxes(&on_boxes, StatusSlot::KeyboardLayout, 1.0), slot_right_in_boxes(&off_boxes, StatusSlot::KeyboardLayout, 1.0));
         assert!(off_boxes.iter().any(|(s, _, _)| *s == Some(StatusSlot::ImeMode)));
         let (x, w) = off_boxes.iter().find(|(s, _, _)| *s == Some(StatusSlot::ImeMode)).map(|(_, x, w)| (*x, *w)).unwrap();
-        assert_eq!(slot_at_in_boxes(&off_boxes, x + w / 2.0), Some(StatusSlot::ImeMode));
+        assert_eq!(slot_at_in_boxes(&off_boxes, x + w / 2.0, 1.0), Some(StatusSlot::ImeMode));
         let off_items = items(&off, &opts, Net::Off);
         let off_ime = off_items.iter().find(|it| it.slot == Some(StatusSlot::ImeMode)).unwrap();
         assert!(off_ime.disabled);
         let on_ime = items(&on, &opts, Net::Off).into_iter().find(|it| it.slot == Some(StatusSlot::ImeMode)).unwrap();
         assert!(!on_ime.disabled);
+    }
+
+    #[test]
+    fn scaled_capsule_layout_hit_and_paint_agree() {
+        let mut s = clock_stats();
+        s.cpu_percent = Some(39.0);
+        s.mem_percent = Some(85.0);
+        s.battery = Some(BatteryStatus { percent: 84, plugged_in: false, charging: false });
+        let opts = StatusOptions { tray: true, ai: false, battery_pct: true };
+        let scales = [0.75, 1.0, 1.5];
+        let widths: Vec<f64> = scales.iter().map(|&sc| status_width(&s, &opts, Net::Wifi(3), 1.0, sc)).collect();
+        assert!(widths[0] < widths[1] && widths[1] < widths[2]);
+        for &sc in &scales {
+            assert!((capsule_height(sc) - CAPSULE_HEIGHT * sc).abs() < 1e-9);
+            let boxes = status_item_boxes(&s, &opts, Net::Wifi(3), 1.0, sc);
+            for (slot, x, w) in &boxes {
+                assert!(*x >= 0.0 && x + w <= status_width(&s, &opts, Net::Wifi(3), 1.0, sc) + 0.01);
+                if let Some(slot) = slot {
+                    assert_eq!(slot_at_in_boxes(&boxes, x + w / 2.0, sc), Some(*slot));
+                    let right = slot_right_in_boxes(&boxes, *slot, sc).unwrap();
+                    assert!((right - (x + w + SLOT_PAD * sc)).abs() < 1e-6);
+                }
+            }
+            assert_eq!(slot_at_in_boxes(&boxes, 0.0, sc), None, "the outer side pad must not be a slot hit");
+
+            // Paint the full scaled pill into a surface just big enough for it: nothing may clip or panic.
+            let h = capsule_height(sc);
+            let w = status_width(&s, &opts, Net::Wifi(3), 1.5, sc);
+            let (pw, ph) = (((w + 8.0) * 1.5).round() as u32, ((h + 8.0) * 1.5).round() as u32);
+            let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
+            let base = Transform::from_scale(1.5, 1.5).pre_translate(4.0, 4.0);
+            let boxes_local: Vec<(f64, f64)> = status_item_boxes(&s, &opts, Net::Wifi(3), 1.5, sc).into_iter().map(|(_, x, bw)| (x, bw)).collect();
+            let paint = StatusCapsulePaint {
+                rect: CapsuleRect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 },
+                stats: &s,
+                opts: &opts,
+                net: Net::Wifi(3),
+                dpi: 1.5,
+                scale: sc,
+                hover: Some(StatusSlot::Battery),
+                pos: &boxes_local,
+            };
+            draw_status_capsule(&mut pm.as_mut(), base, &paint);
+            assert!(pm.data().iter().any(|&b| b != 0));
+        }
     }
 }
