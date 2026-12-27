@@ -40,6 +40,14 @@ const TEXT_SIZE: f64 = 13.0;
 const GLYPH_PX: f64 = 15.0;
 const VALUE_WEIGHT: i32 = 600;
 const CLOCK_WEIGHT: i32 = 500;
+/// Worst-case digit templates for the resource numbers. Their measured width fixes the resource
+/// capsule's length so a changing reading never resizes the pill (and shifts the centered taskbar).
+const CPU_WIDTH_SAMPLE: &str = "888%";
+const MEM_WIDTH_SAMPLE: &str = "888% 888.8 GB";
+/// The resource capsule is 1/8 shorter than the full worst-case layout; edge padding absorbs length changes.
+const RESOURCE_LEN_FACTOR: f64 = 7.0 / 8.0;
+/// Tight gap between the CPU and memory groups, matching the icon-to-text gap.
+const RESOURCE_ITEM_GAP: f64 = ICON_GAP;
 const VALUE_ALPHA: f32 = 0.95;
 const CLOCK_DATE_ALPHA: f32 = 0.84;
 const CLOCK_TIME_ALPHA: f32 = 0.95;
@@ -333,10 +341,23 @@ fn content_width(items: &[Item], dpi: f64, scale: f64) -> f64 {
     w
 }
 
-/// Width of the computer resource capsule in DIPs for `stats`; zero when neither CPU nor memory is available.
+/// Fixed width of the computer resource capsule in DIPs; zero when neither CPU nor memory is available.
+/// Derived from the worst-case readings and shortened by 1/8: actual content is centered inside it,
+/// so growing numbers eat into the symmetric edge gaps instead of resizing the pill.
 pub fn resource_width(stats: &SystemStats, dpi: f64, scale: f64) -> f64 {
     let dpi = dpi.max(0.5);
-    content_width(&resource_items(stats), dpi, scale).max(capsule_height(scale))
+    let s = norm_scale(scale);
+    let list = resource_items(stats);
+    if list.is_empty() {
+        return 0.0;
+    }
+    let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+    let mut full = 2.0 * SIDE_PAD * s + SEG_GAP * s * (list.len() - 1) as f64;
+    for item in &list {
+        let sample = if item.icon == IconKind::Cpu { CPU_WIDTH_SAMPLE } else { MEM_WIDTH_SAMPLE };
+        full += (ICON_SIZE + ICON_GAP) * s + text_width_dip(sample, f, dpi);
+    }
+    (full * RESOURCE_LEN_FACTOR).max(capsule_height(s))
 }
 
 /// Width of the device status capsule in DIPs for `stats`.
@@ -360,14 +381,23 @@ pub fn status_item_boxes(stats: &SystemStats, opts: &StatusOptions, net: Net, dp
 }
 
 /// Target `(left, width)` of each resource capsule item, in capsule-local DIPs.
+/// The metrics sit tightly together, centered in the fixed-width pill; only the edge gaps give way
+/// when a reading gets longer.
 pub fn resource_item_boxes(stats: &SystemStats, dpi: f64, scale: f64) -> Vec<(f64, f64)> {
     let dpi = dpi.max(0.5);
-    let mut out = Vec::new();
-    let mut cx = SIDE_PAD * norm_scale(scale);
-    for item in resource_items(stats) {
-        let w = item_width(&item, dpi, scale);
+    let s = norm_scale(scale);
+    let list = resource_items(stats);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let widths: Vec<f64> = list.iter().map(|it| item_width(it, dpi, s)).collect();
+    let gap = RESOURCE_ITEM_GAP * s;
+    let content: f64 = widths.iter().sum::<f64>() + gap * (list.len() - 1) as f64;
+    let mut cx = ((resource_width(stats, dpi, s) - content) / 2.0).max(0.0);
+    let mut out = Vec::with_capacity(list.len());
+    for w in widths {
         out.push((cx, w));
-        cx += w + SEG_GAP * norm_scale(scale);
+        cx += w + gap;
     }
     out
 }
@@ -769,11 +799,13 @@ pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleR
     };
     let is = IconScale::new(s, dpi);
     for (i, item) in list.iter().enumerate() {
-        let (cx, _w) = boxes[i];
+        let (cx, w) = boxes[i];
         draw_icon(pm, origin, cx as f32, cy, item, Net::Off, is);
         let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+        let right = cx + w;
         for text in &item.texts {
-            let tx = cx + (ICON_SIZE + ICON_GAP) * s;
+            // Right-align inside the reserved slot: the number's end stays pinned even when its glyphs change.
+            let tx = right - text_width_dip(text, f, dpi);
             draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
         }
     }
@@ -814,8 +846,9 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
             IconKind::Cpu | IconKind::Memory => {
                 draw_icon(pm, origin, x_dip, cy, item, nets, is);
                 let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+                let right = cx + w;
                 for text in &item.texts {
-                    let tx = cx + (ICON_SIZE + ICON_GAP) * s;
+                    let tx = right - text_width_dip(text, f, dpi);
                     draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
                 }
             }
@@ -899,6 +932,69 @@ mod tests {
         let with_mem = resource_width(&s, 1.0, 1.0);
         assert!(with_mem > with_cpu);
         assert!(status_width(&s, &default_opts(), Net::Off, 1.0, 1.0) == status_width(&clock_stats(), &default_opts(), Net::Off, 1.0, 1.0));
+    }
+
+    #[test]
+    fn resource_capsule_is_one_eighth_shorter() {
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            for scale in [0.75, 1.0, 1.2, 1.5] {
+                let s = clock_stats_with_resources(37.0, 52.0, 8.2);
+                let sc = norm_scale(scale);
+                let f = font(TEXT_SIZE * sc, VALUE_WEIGHT, dpi);
+                let full = 2.0 * SIDE_PAD * sc + SEG_GAP * sc
+                    + (ICON_SIZE + ICON_GAP) * sc + text_width_dip(CPU_WIDTH_SAMPLE, f, dpi)
+                    + (ICON_SIZE + ICON_GAP) * sc + text_width_dip(MEM_WIDTH_SAMPLE, f, dpi);
+                assert!((resource_width(&s, dpi, scale) - (full * 7.0 / 8.0).max(capsule_height(sc))).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn resource_centered_growth_eats_edge_gaps() {
+        let samples = [
+            (1.0, 0.0, 0.0),
+            (8.0, 9.0, 0.9),
+            (37.0, 52.0, 8.2),
+            (100.0, 100.0, 99.9),
+            (100.0, 100.0, 999.9),
+        ];
+        for dpi in [1.0, 1.25, 2.0] {
+            for scale in [1.0, 1.2] {
+                let s = norm_scale(scale);
+                let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
+                let widest = [CPU_WIDTH_SAMPLE, MEM_WIDTH_SAMPLE];
+                let width = resource_width(&clock_stats_with_resources(samples[0].0, samples[0].1, samples[0].2), dpi, scale);
+                let mut edges = Vec::new();
+                for (cpu, mem, gb) in samples {
+                    let st = clock_stats_with_resources(cpu, mem, gb);
+                    assert_eq!(resource_width(&st, dpi, scale), width);
+                    let boxes = resource_item_boxes(&st, dpi, scale);
+                    assert_eq!(boxes.len(), 2);
+                    let left_edge = boxes[0].0;
+                    let right_edge = width - (boxes[1].0 + boxes[1].1);
+                    assert!((left_edge - right_edge).abs() < 0.01, "content must stay centered");
+                    assert!(left_edge >= 0.0 && right_edge >= 0.0);
+                    assert!((boxes[1].0 - (boxes[0].0 + boxes[0].1) - RESOURCE_ITEM_GAP * s).abs() < 0.01, "no middle hole");
+                    for (i, item) in resource_items(&st).iter().enumerate() {
+                        let text = &item.texts[0];
+                        assert!((boxes[i].1 - ((ICON_SIZE + ICON_GAP) * s + text_width_dip(text, f, dpi))).abs() < 0.01);
+                        assert!(text_width_dip(text, f, dpi) <= text_width_dip(widest[i], f, dpi) + 0.01);
+                    }
+                    edges.push(left_edge);
+                }
+                for pair in edges.windows(2) {
+                    assert!(pair[0] > pair[1], "longer readings must consume the edge gaps");
+                }
+            }
+        }
+    }
+
+    fn clock_stats_with_resources(cpu: f64, mem: f64, gb: f64) -> SystemStats {
+        let mut s = clock_stats();
+        s.cpu_percent = Some(cpu as f32);
+        s.mem_percent = Some(mem as f32);
+        s.mem_used_gb = Some(gb as f32);
+        s
     }
 
     #[test]
