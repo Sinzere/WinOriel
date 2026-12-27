@@ -384,28 +384,139 @@ impl Default for Config {
     }
 }
 
-/// Write config.json through a temporary file and a rename, so a crash or power cut mid-write never leaves a
-/// half-written file (which the next start would read as no config at all).
-fn write_atomic(s: &str) {
+fn backup_path() -> String {
+    format!("{}.bak", path())
+}
+
+/// Write text through a temporary file and a rename, so a crash or power cut mid-write never leaves a
+/// half-written file (which the next start would read as no config at all). Retries rename briefly in case
+/// antivirus or an editor momentarily holds the destination, and reports success to the caller.
+fn write_atomic(s: &str) -> bool {
     let tmp = format!("{}.tmp", path());
-    if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, path()).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(path(), s);
+    if std::fs::write(&tmp, s).is_err() {
+        return false;
+    }
+    for attempt in 0..4 {
+        if std::fs::rename(&tmp, path()).is_ok() {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path(), s).is_ok()
+}
+
+fn bytes_hash(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn raw_fingerprint(raw: &str) -> u64 {
+    bytes_hash(raw.as_bytes())
+}
+
+pub(crate) fn disk_fingerprint() -> Option<u64> {
+    std::fs::read(path()).ok().map(|b| bytes_hash(&b))
+}
+
+pub(crate) fn read_disk_raw() -> Option<String> {
+    std::fs::read_to_string(path()).ok()
+}
+
+/// Write `val` to config.json atomically and refresh the last-good `.bak` from the previous valid config.
+/// Returns the FNV fingerprint of the exact bytes written.
+fn write_config_value(val: &Value) -> Option<u64> {
+    let s = serde_json::to_string_pretty(val).ok()?;
+    if serde_json::from_str::<Value>(&s).is_err() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(dir());
+    if let Ok(prev) = std::fs::read_to_string(path()) {
+        if serde_json::from_str::<Value>(prev.trim_start_matches('\u{feff}')).is_ok() {
+            let _ = std::fs::copy(path(), backup_path());
+        }
+    }
+    if write_atomic(&s) {
+        Some(raw_fingerprint(&s))
+    } else {
+        None
     }
 }
 
+fn parse_raw_config(raw: &str) -> Option<(Config, bool)> {
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let need_marker = v.get("AppsInDock").is_none();
+    let c = Config::from_value(Some(v))?;
+    Some((c, need_marker))
+}
+
+/// Merge the in-memory config onto what is currently on disk: only keys that changed in memory since
+/// `base` overwrite `disk`. Keys edited externally on disk meanwhile (and unknown keys) are left intact.
+pub(crate) fn merge_for_save(cur: &Value, base: &Value, disk: Option<Value>) -> Value {
+    let (Some(cur_obj), Some(base_obj)) = (cur.as_object(), base.as_object()) else { return cur.clone() };
+    let mut out: Map<String, Value> = match disk {
+        Some(Value::Object(d)) => d,
+        _ => cur_obj.clone(),
+    };
+    let keys: std::collections::BTreeSet<&String> = cur_obj.keys().chain(base_obj.keys()).collect();
+    for k in keys {
+        let cv = cur_obj.get(k);
+        let bv = base_obj.get(k);
+        if cv != bv {
+            match cv {
+                Some(v) => {
+                    out.insert(k.clone(), v.clone());
+                }
+                None => {
+                    out.remove(k);
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 impl Config {
+    /// Read the config from disk. Only a genuinely missing file gets a fresh default written; a file that
+    /// exists but is locked or unreadable right now is retried, never overwritten with defaults. If it is
+    /// permanently unreadable, fall back to the last-good `.bak` or defaults in memory only.
     pub fn load() -> Config {
-        let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())) else {
+        if !std::path::Path::new(&path()).exists() {
             let mut c = Config::default();
             c.extra.insert("AppsInDock".into(), Value::Bool(true));
             c.save();
             return c;
-        };
+        }
+        for attempt in 0..5 {
+            if let Ok(raw) = std::fs::read_to_string(path()) {
+                if let Some((c, need_marker)) = parse_raw_config(&raw) {
+                    if need_marker {
+                        c.save();
+                    }
+                    return c;
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(backup_path()) {
+            if let Some((c, _)) = parse_raw_config(&raw) {
+                return c;
+            }
+        }
+        let mut c = Config::default();
+        c.extra.insert("AppsInDock".into(), Value::Bool(true));
         c
     }
 
-    fn from_value(value: Option<Value>) -> Option<Config> {
+    pub(crate) fn from_value(value: Option<Value>) -> Option<Config> {
         let mut c = Config::default();
         let Some(Value::Object(mut v)) = value else { return None };
         let mut b = |k: &str, d: &mut bool| {
@@ -556,7 +667,7 @@ impl Config {
         changed || marker_was
     }
 
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut m = self.extra.clone();
         let fields = json!({
             "Pinned": self.pinned,
@@ -635,10 +746,15 @@ impl Config {
                 }
             }
         }
-        let _ = std::fs::create_dir_all(dir());
-        if let Ok(s) = serde_json::to_string_pretty(&val) {
-            write_atomic(&s);
-        }
+        write_config_value(&val);
+    }
+
+    /// Save `self` onto the latest on-disk JSON, writing back only keys changed since `baseline` so edits
+    /// made to config.json by another writer meanwhile are not overwritten. Returns `(merged_json, hash)`.
+    pub(crate) fn save_merged(&self, baseline: &Value) -> Option<(Value, u64)> {
+        let merged = merge_for_save(&self.to_value(), baseline, read_disk());
+        let hash = write_config_value(&merged)?;
+        Some((merged, hash))
     }
 
 }
@@ -961,6 +1077,81 @@ mod tests {
         let saved = unknown.to_value();
         assert_eq!(saved["DockStyle"], Value::String("classic".into()));
         assert_eq!(saved["FutureSetting"], json!(7));
+    }
+
+    #[test]
+    fn capsule_scale_defaults_clamps_and_round_trips() {
+        assert_eq!(Config::default().capsule_scale, 1.0);
+        let legacy = Config::from_value(Some(json!({ "AppsInDock": true }))).unwrap();
+        assert_eq!(legacy.capsule_scale, 1.0);
+        let big = Config::from_value(Some(json!({ "AppsInDock": true, "CapsuleScale": 1.25, "FutureKey": "keep" }))).unwrap();
+        assert_eq!(big.capsule_scale, 1.25);
+        let again = Config::from_value(Some(big.to_value())).unwrap();
+        assert_eq!(again.capsule_scale, 1.25);
+        assert_eq!(again.to_value()["FutureKey"], json!("keep"));
+        for raw in [-3.0, 0.0, 99.0, 0.6] {
+            let c = Config::from_value(Some(json!({ "AppsInDock": true, "CapsuleScale": raw }))).unwrap();
+            assert!(c.capsule_scale >= CAPSULE_SCALE.0 && c.capsule_scale <= CAPSULE_SCALE.1);
+        }
+    }
+
+    #[test]
+    fn merge_for_save_keeps_external_edits_and_parse_is_pure() {
+        let base = json!({ "Magnify": 1.7, "DockGap": 6.0, "KeepMe": "old" });
+        let cur = json!({ "Magnify": 2.0, "DockGap": 6.0, "KeepMe": "old", "IconSize": 48.0 });
+        let disk = json!({ "Magnify": 1.7, "DockGap": 11.0, "KeepMe": "edited-outside", "ExternalOnly": true });
+        let merged = merge_for_save(&cur, &base, Some(disk));
+        assert_eq!(merged["Magnify"], json!(2.0), "local change wins for the key we changed");
+        assert_eq!(merged["DockGap"], json!(11.0), "external change to untouched key is kept");
+        assert_eq!(merged["KeepMe"], json!("edited-outside"), "external edit to untouched key is kept");
+        assert_eq!(merged["ExternalOnly"], json!(true), "unknown external key survives");
+        assert_eq!(merged["IconSize"], json!(48.0));
+
+        // Local deletion of a key present in baseline removes it from disk copy too.
+        let base2 = json!({ "RemoveMe": true, "Same": 1 });
+        let cur2 = json!({ "Same": 1 });
+        let disk2 = json!({ "RemoveMe": true, "Same": 1 });
+        assert!(merge_for_save(&cur2, &base2, Some(disk2)).get("RemoveMe").is_none());
+
+        // Pure parser: valid BOM JSON with missing marker reports need_marker without touching disk.
+        let raw = "\u{feff}{ \"Magnify\": 2.2, \"FutureKey\": 9 }";
+        let (c, need_marker) = parse_raw_config(raw).unwrap();
+        assert!(need_marker);
+        assert_eq!(c.magnify, 2.2);
+        assert_eq!(c.extra.get("AppsInDock"), Some(&Value::Bool(true)));
+        assert_eq!(c.extra.get("FutureKey"), Some(&json!(9)));
+        assert!(parse_raw_config("{ not valid json").is_none());
+    }
+
+    #[test]
+    fn settings_changes_survive_full_json_save_and_reload() {
+        use crate::fly_settings::{apply, Key};
+        const KEYS: &[Key] = &[
+            Key::IconSize, Key::CapsuleScale, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads,
+            Key::Batteries, Key::Tiles, Key::Badges, Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher,
+            Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct,
+            Key::AiUsage, Key::ClaudeOAuth, Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed,
+            Key::HideDelay, Key::HideSpeed, Key::ReduceMotion, Key::Language, Key::InterfaceFont, Key::LaunchpadStyle,
+            Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened, Key::DockTint,
+            Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::DockStyle, Key::MenuBarSolid,
+            Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen,
+        ];
+        for &k in KEYS {
+            let mut c = Config::default();
+            c.extra.insert("AppsInDock".into(), json!(true));
+            let before = c.to_value();
+            // Try candidate inputs until the config value actually changes (switches toggle, sliders move).
+            for v in [1.0, 0.0, 0.7, 1.25, 0.55, 2.5, 80.0, 17.0, 3.0, 2.0] {
+                apply(&mut c, k, v);
+                if c.to_value() != before {
+                    break;
+                }
+            }
+            assert_ne!(c.to_value(), before, "test could not change {k:?}");
+            let saved = c.to_value();
+            let loaded = Config::from_value(Some(saved.clone())).unwrap();
+            assert_eq!(loaded.to_value(), saved, "{k:?} did not survive Config JSON round-trip");
+        }
     }
 
     #[test]

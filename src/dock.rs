@@ -715,6 +715,10 @@ pub struct Dock {
     pub cfg: Config,
     pub display: Display,
     pub config_dirty: bool,
+    /// JSON snapshot of cfg at the last load/save/sync, used for field-level merge on save.
+    cfg_base_json: serde_json::Value,
+    /// FNV fingerprint of config.json bytes as last read/written, for external edit detection.
+    disk_hash: Option<u64>,
     shell: Shell,
     pub dpi: f64,
     screen_w: f64,
@@ -1058,8 +1062,10 @@ impl Dock {
         if display.primary { PRIMARY_HWND.set(hwnd.0 as isize); }
         let (screen_w, screen_h, dpi) = display.dimensions();
         let now = Instant::now();
+        let cfg_base_json = cfg.to_value();
+        let disk_hash = crate::config::disk_fingerprint();
         Dock {
-            hwnd, cfg, display, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
+            hwnd, cfg, display, config_dirty: false, cfg_base_json, disk_hash, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, plate_base: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
             plate_w: 0.0, app_plates: [(0.0, 0.0); APP_CAPSULE_PLATES], status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_item_boxes: Vec::new(), resource_item_boxes: Vec::new(), status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
@@ -1205,11 +1211,41 @@ impl Dock {
     }
 
     fn persist(&mut self) {
-        self.cfg.save();
+        if let Some((merged_json, hash)) = self.cfg.save_merged(&self.cfg_base_json) {
+            self.disk_hash = Some(hash);
+            self.cfg_base_json = merged_json.clone();
+            if let Some(mc) = crate::config::Config::from_value(Some(merged_json)) {
+                let old = std::mem::replace(&mut self.cfg, mc);
+                if self.cfg.to_value() != old.to_value() {
+                    self.settings_changed(&old, true);
+                }
+            }
+        } else {
+            self.cfg.save();
+        }
+        self.config_dirty = true;
+    }
+
+    /// When config.json was edited outside this dock, load it live (without writing back to disk) so external
+    /// settings changes take effect and are not overwritten by our stale in-memory copy on a later save.
+    pub fn sync_external_config(&mut self) {
+        let Some(raw) = crate::config::read_disk_raw() else { return };
+        let hash = crate::config::raw_fingerprint(&raw);
+        if self.disk_hash == Some(hash) {
+            return;
+        }
+        // An incomplete write or invalid JSON is left alone and retried on the next tick; never overwrite it.
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else { return };
+        let Some(c) = crate::config::Config::from_value(Some(v)) else { return };
+        self.disk_hash = Some(hash);
+        self.cfg_base_json = c.to_value();
+        self.mirror_config(&c, true);
+        // Propagate to secondary docks in memory via App::sync_config (they do not write config.json).
         self.config_dirty = true;
     }
 
     pub fn mirror_config(&mut self, cfg: &Config, relayout: bool) {
+        self.cfg_base_json = cfg.to_value();
         let old = std::mem::replace(&mut self.cfg, cfg.clone());
         self.settings_changed(&old, relayout);
         if old.pinned != cfg.pinned || old.recent != cfg.recent || old.icon_overrides != cfg.icon_overrides {
@@ -3977,6 +4013,9 @@ impl Dock {
             DockEv::Up => return self.on_up(),
             DockEv::RightUp => return self.context_menu(),
             DockEv::Refresh => {
+                if self.main_dock() {
+                    self.sync_external_config();
+                }
                 let dark = crate::sysctl::system_dark();
                 if self.system_dark != dark {
                     self.system_dark = dark;
