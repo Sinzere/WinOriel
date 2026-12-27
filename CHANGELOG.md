@@ -6,6 +6,26 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Dock now has a **Capsule size** slider in capsule mode (`CapsuleScale`, 75%–150%, default 100%), scaling all
+  three capsules — height, app icons, status/resource icons and text, spacing and hover pills — together. The classic
+  Size slider (`IconSize`) is unchanged for classic dock mode.
+- **Show Desktop** button in the far-right slot of the status capsule, after the clock/date, drawn as a white ring icon;
+  clicking toggles Windows' native Show Desktop (`Win+D` behaviour, second click restores window order).
+- Settings → General now has an **Open WinOriel at Login** switch backed by the Windows `HKCU\...\Run` key; it reflects
+  and clears Task Manager's Startup apps disabled mark and stays independent of `config.json`.
+
+### Fixed
+
+- Tray overflow (`^`) no longer shows Explorer / shell system icons such as the speaker (volume), network, battery or
+  stray `explorer.exe` icons. Shell hosts are skipped when rebroadcasting `TaskbarCreated` and filtered on arrival,
+  while third-party and regular app notification icons remain listed.
+- Settings persistence is hardened across restarts: `config.json` is never replaced with defaults when an existing
+  file is momentarily locked or unreadable (retried on load, last-good `.bak` fallback, atomic rename retries); saves
+  merge only changed keys onto the current disk contents; external edits to `config.json` are detected on the primary
+  dock's refresh tick and applied live without being overwritten by stale in-memory state.
+
 ## [0.0.1] - 2026-12-26
 
 First standalone release of WinOriel, a single-file Windows 11 x64 taskbar and dock written in Rust on Win32.
