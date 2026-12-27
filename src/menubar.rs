@@ -334,7 +334,7 @@ fn startup_disabled() -> bool {
     }
 }
 
-fn at_login() -> bool {
+pub fn at_login() -> bool {
     run_value().is_some() && !startup_disabled()
 }
 
@@ -359,13 +359,16 @@ fn clear_startup_disabled() {
     }
 }
 
-fn toggle_login() {
+/// Set the Run key entry directly from the boolean switch state (idempotent: repeated calls with the same
+/// value do not toggle back and forth). Writes the current executable's quoted path to HKCU Run and clears
+/// Task Manager's StartupApproved disabled mark when turning on.
+pub fn set_at_login(on: bool) {
     unsafe {
         let mut k = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut k).is_err() {
             return;
         }
-        if at_login() {
+        if !on {
             let _ = RegDeleteValueW(k, w!("WinOriel"));
         } else {
             set_run_value(k);
@@ -373,6 +376,10 @@ fn toggle_login() {
         }
         let _ = RegCloseKey(k);
     }
+}
+
+fn toggle_login() {
+    set_at_login(!at_login());
 }
 
 /// At start: when "Open WinOriel at Login" is on but its Run value points at an exe that is no longer there

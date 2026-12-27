@@ -79,6 +79,8 @@ pub enum Key {
     MenuBarFullscreen,
     /// Alt+` cycles through an app's windows while the switcher is on
     AltBacktick,
+    /// Run-key login item; stored in the registry, not in Config
+    OpenAtLogin,
 }
 
 pub enum Change {
@@ -245,6 +247,8 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::LiveGlass => Some(&mut c.live_glass),
         Key::LaunchBounce => Some(&mut c.launch_bounce),
         Key::BounceUntilOpened => Some(&mut c.attention_repeat),
+        // Stored in HKCU Run, handled in Settings::set; never written into config.json.
+        Key::OpenAtLogin => None,
     };
     match flag {
         Some(f) => {
@@ -420,7 +424,10 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 Row::Note("Reduce motion snaps the dock instead of animating it. Turn the Genie effect off to minimize with the Windows animation."),
             ]));
         }
-        _ => v.push(("", vec![Row::Dropdown(Key::Language)])),
+        _ => {
+            v.push(("", vec![Row::Switch(Key::OpenAtLogin, "Open WinOriel at Login")]));
+            v.push(("", vec![Row::Dropdown(Key::Language)]));
+        }
     }
     v
 }
@@ -451,11 +458,14 @@ pub struct Settings {
     confirm_reset: bool,
     /// the sidebar page shown
     pane: usize,
+    /// live Run-key login state (kept outside Config so config.json is never the source of truth for it)
+    login_at: bool,
 }
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        let login_at = if cfg!(test) { false } else { crate::menubar::at_login() };
+        Settings { cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0, login_at }
     }
 
     /// The restart-only settings this process is actually running with.
@@ -468,6 +478,9 @@ impl Settings {
     }
 
     fn value(&self, k: Key) -> f64 {
+        if k == Key::OpenAtLogin {
+            return if self.login_at { 1.0 } else { 0.0 };
+        }
         value_of(&self.cfg, k)
     }
 
@@ -510,6 +523,19 @@ impl Settings {
     }
 
     fn set(&mut self, k: Key, v: f64, done: bool) {
+        if k == Key::OpenAtLogin {
+            // Tests must never touch the user's real HKCU Run key.
+            #[cfg(not(test))]
+            {
+                crate::menubar::set_at_login(v >= 0.5);
+                self.login_at = crate::menubar::at_login();
+            }
+            #[cfg(test)]
+            {
+                self.login_at = v >= 0.5;
+            }
+            return;
+        }
         if apply(&mut self.cfg, k, v) || done {
             if k == Key::Language {
                 crate::i18n::set(&self.cfg.language); // this window redraws before the app sees the change
@@ -720,6 +746,8 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::LiveGlass => b(c.live_glass),
         Key::LaunchBounce => b(c.launch_bounce),
         Key::BounceUntilOpened => b(c.attention_repeat),
+        // Always default-equal in value_of so "Reset to Defaults" leaves the user's startup choice alone.
+        Key::OpenAtLogin => 0.0,
     }
 }
 
@@ -831,6 +859,10 @@ impl Content for Settings {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
+        if !cfg!(test) {
+            // Stay in sync if Startup apps (Task Manager) or the Run key changed while Settings is open.
+            self.login_at = crate::menubar::at_login();
+        }
         let cw = ui.w;
         traffic_lights(ui, TITLE_H / 2.0);
         let ver = format!("v{}", crate::update::CURRENT);
@@ -1121,6 +1153,23 @@ mod tests {
             assert_eq!(Settings::key_of(i as u32 + 1), Some(*k));
         }
         assert!(ALL.len() < ID_RESTART as usize);
+    }
+
+    /// Render General pane's login switch off/on (cargo test general_pane_snapshot -- --ignored --test-threads=1).
+    /// Pure offscreen render under cfg(test): writes PNGs to target/ and never touches HKCU Run or config.json.
+    #[test]
+    #[ignore]
+    fn general_pane_snapshot() {
+        crate::i18n::set("zh-CN");
+        for (on, file) in [(false, "settings_general_off"), (true, "settings_general_on")] {
+            let mut s = Settings::new(&Config::default());
+            s.pane = 5;
+            s.set(Key::OpenAtLogin, if on { 1.0 } else { 0.0 }, true);
+            let (w, h, px) = crate::flyout::snapshot(&mut s, 1.5);
+            let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
+            assert!(crate::gfx::save_png(&path, w, h, &px));
+        }
+        crate::i18n::set("en");
     }
 
     /// Render the window to target/settings.png and settings_id.png (cargo test snapshot -- --ignored).
