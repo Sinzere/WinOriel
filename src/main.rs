@@ -205,6 +205,10 @@ impl App {
                     push(Ev::Dock(source, dock::DockEv::Refresh));
                 }
             }
+            Act::ShowDesktop => {
+                self.close_flyout();
+                shell::toggle_show_desktop();
+            }
             Act::Flyout(kind, right_px, top_px) => self.toggle_flyout_at(kind, right_px, Some((right_px, top_px))),
             Act::Fullscreen => self.update_fullscreen(),
             Act::Minimize { fg, wins } => {

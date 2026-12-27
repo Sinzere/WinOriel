@@ -124,6 +124,8 @@ pub enum Act {
     OpenStart,
     /// the capsule IME mode button was clicked: toggle Chinese/English mode
     ToggleImeMode,
+    /// the capsule Show Desktop button (far right of status capsule) was clicked
+    ShowDesktop,
     /// open a status flyout from the capsule taskbar (kind, anchor right edge and top in screen px)
     Flyout(BarExtra, i32, i32),
 }
@@ -2176,6 +2178,10 @@ impl Dock {
                                 self.wake();
                                 return Some(Act::ToggleSettings);
                             }
+                            capsule::StatusAction::ShowDesktop => {
+                                self.wake();
+                                return Some(Act::ShowDesktop);
+                            }
                             capsule::StatusAction::Flyout(kind) => {
                                 if let Some((right, top)) = self.status_flyout_anchor(kind) {
                                     self.wake();
@@ -3244,6 +3250,7 @@ impl Dock {
             Some(capsule::StatusSlot::Calendar) => 8,
             Some(capsule::StatusSlot::ImeMode) => 9,
             Some(capsule::StatusSlot::KeyboardLayout) => 10,
+            Some(capsule::StatusSlot::ShowDesktop) => 11,
         };
         k.push(self.last_app.0 as usize as u64);
         k.push(net_code | (hover_code << 4) | ((self.ai_gen & 0xFFFF_FFFF) << 8));

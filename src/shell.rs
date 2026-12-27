@@ -737,6 +737,18 @@ pub fn minimize(h: HWND) {
     }
 }
 
+/// Toggle Show Desktop with the exact Win+D behaviour (minimizes app windows, or restores them back in their
+/// original stacking order when pressed again). Call on the UI thread's STA, which main initializes at startup.
+pub fn toggle_show_desktop() {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellDispatch4, Shell as ShellClsid};
+    unsafe {
+        if let Ok(disp) = CoCreateInstance::<_, IShellDispatch4>(&ShellClsid, None, CLSCTX_INPROC_SERVER) {
+            let _ = disp.ToggleDesktop();
+        }
+    }
+}
+
 /// Un-minimizes a window. ShowWindowAsync, because a plain ShowWindow on another app's window waits until that app
 /// handles it, so an app that is busy or hung would freeze the dock or Alt+Tab with it. It is refused
 /// (ERROR_ACCESS_DENIED) for an elevated window, e.g. an Administrator PowerShell, because UIPI blocks a

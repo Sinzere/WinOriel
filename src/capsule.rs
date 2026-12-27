@@ -68,6 +68,7 @@ pub enum StatusSlot {
     Search,
     ControlCenter,
     Calendar,
+    ShowDesktop,
 }
 
 /// What a status capsule click asks the app to do.
@@ -76,12 +77,13 @@ pub enum StatusAction {
     Flyout(crate::menubar::Extra),
     ToggleImeMode,
     OpenSettings,
+    ShowDesktop,
 }
 
 impl StatusSlot {
     pub fn extra(self) -> Option<crate::menubar::Extra> {
         Some(match self {
-            StatusSlot::ImeMode | StatusSlot::KeyboardLayout | StatusSlot::ControlCenter => return None,
+            StatusSlot::ImeMode | StatusSlot::KeyboardLayout | StatusSlot::ControlCenter | StatusSlot::ShowDesktop => return None,
             StatusSlot::Tray => crate::menubar::Extra::Tray,
             StatusSlot::Ai => crate::menubar::Extra::Ai,
             StatusSlot::Battery => crate::menubar::Extra::Battery,
@@ -98,6 +100,7 @@ impl StatusSlot {
             StatusSlot::KeyboardLayout => StatusAction::Flyout(crate::menubar::Extra::KeyboardLayout),
             // The former Control Center slot now opens WinOriel's own Settings window.
             StatusSlot::ControlCenter => StatusAction::OpenSettings,
+            StatusSlot::ShowDesktop => StatusAction::ShowDesktop,
             _ => StatusAction::Flyout(self.extra().unwrap()),
         }
     }
@@ -116,6 +119,7 @@ enum IconKind {
     Search,
     Cc,
     Clock,
+    ShowDesktop,
 }
 
 struct Item {
@@ -233,6 +237,8 @@ fn items(stats: &SystemStats, opts: &StatusOptions, net: Net) -> Vec<Item> {
         ime_icon: None,
         disabled: false,
     });
+    // Far-right slot, to the right of the clock/date, like the Windows taskbar's Show Desktop strip.
+    out.push(Item { icon: IconKind::ShowDesktop, slot: Some(StatusSlot::ShowDesktop), texts: Vec::new(), battery: None, ai: None, ime_icon: None, disabled: false });
     out
 }
 
@@ -300,6 +306,7 @@ fn item_width(item: &Item, dpi: f64, scale: f64) -> f64 {
         }
         IconKind::Wifi => 17.0 * s,
         IconKind::Cc => 17.0 * s,
+        IconKind::ShowDesktop => 14.0 * s,
         IconKind::Clock => {
             let f = font(TEXT_SIZE * s, CLOCK_WEIGHT, dpi);
             let mut w = 0.0;
@@ -571,6 +578,13 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
         }
         IconKind::Wifi => draw_net(pm, tf, left, cy, net, glyph_px),
         IconKind::Cc => draw_gear(pm, tf, left, cy, glyph_px),
+        IconKind::ShowDesktop => {
+            // Crisp white ring centred in the 14 DIP slot (local base coords under the icon transform).
+            let st = Stroke { width: 1.5, line_cap: LineCap::Round, ..Default::default() };
+            if let Some(ring) = PathBuilder::from_circle(7.0, cy, 5.5) {
+                stroke(pm, &ring, tf, white, &st);
+            }
+        }
         IconKind::Tray | IconKind::Ime | IconKind::Apps | IconKind::Search => {}
     }
 }
@@ -845,7 +859,7 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
                     draw_text(pm, origin, text, f, cx + 19.0 * s, cy, dpi32, VALUE_ALPHA);
                 }
             }
-            IconKind::Wifi | IconKind::Cc => {
+            IconKind::Wifi | IconKind::Cc | IconKind::ShowDesktop => {
                 draw_icon(pm, origin, x_dip, cy, item, nets, is);
             }
         }
@@ -932,7 +946,7 @@ mod tests {
         s.mem_percent = Some(40.0);
         let list = items(&s, &default_opts(), Net::Off);
         let kinds: Vec<_> = list.iter().map(|it| it.icon).collect();
-        assert_eq!(kinds, vec![IconKind::Ime, IconKind::Ime, IconKind::Wifi, IconKind::Apps, IconKind::Search, IconKind::Cc, IconKind::Clock]);
+        assert_eq!(kinds, vec![IconKind::Ime, IconKind::Ime, IconKind::Wifi, IconKind::Apps, IconKind::Search, IconKind::Cc, IconKind::Clock, IconKind::ShowDesktop]);
         assert!(!list.iter().any(|it| it.icon == IconKind::Battery));
         let res = resource_items(&s);
         let rk: Vec<_> = res.iter().map(|it| it.icon).collect();
@@ -948,8 +962,10 @@ mod tests {
         let kinds: Vec<_> = slots.iter().map(|(k, _, _)| *k).collect();
         assert_eq!(kinds, vec![
             StatusSlot::Tray, StatusSlot::ImeMode, StatusSlot::KeyboardLayout, StatusSlot::Battery, StatusSlot::Wifi, StatusSlot::Apps,
-            StatusSlot::Search, StatusSlot::ControlCenter, StatusSlot::Calendar,
+            StatusSlot::Search, StatusSlot::ControlCenter, StatusSlot::Calendar, StatusSlot::ShowDesktop,
         ]);
+        assert_eq!(StatusSlot::ShowDesktop.extra(), None);
+        assert_eq!(StatusSlot::ShowDesktop.action(), StatusAction::ShowDesktop);
         for (_, x, w) in &slots {
             assert!(*x >= 0.0 && *x + *w <= status_width(&s, &opts, Net::Off, 1.0, 1.0) + 0.01);
         }
@@ -989,6 +1005,15 @@ mod tests {
         assert_eq!(StatusSlot::Tray.action(), StatusAction::Flyout(crate::menubar::Extra::Tray));
         assert_eq!(StatusSlot::ControlCenter.action(), StatusAction::OpenSettings);
         assert_eq!(StatusSlot::ControlCenter.extra(), None);
+        // Show Desktop is the last slot to the right of the clock/date, and its box hits and grows with scale.
+        let cal = pos(StatusSlot::Calendar);
+        let sd = pos(StatusSlot::ShowDesktop);
+        assert!(sd.0 >= cal.0 + cal.1, "Show Desktop must sit to the right of the clock");
+        assert_eq!(slot_at_in_boxes(&boxes, sd.0 + sd.1 / 2.0, 1.0), Some(StatusSlot::ShowDesktop));
+        let sd_small = status_item_boxes(&s, &opts, Net::Off, 1.0, 0.75).iter().find(|(k, _, _)| *k == Some(StatusSlot::ShowDesktop)).copied().unwrap();
+        let sd_big = status_item_boxes(&s, &opts, Net::Off, 1.0, 1.5).iter().find(|(k, _, _)| *k == Some(StatusSlot::ShowDesktop)).copied().unwrap();
+        let sd_box_w = boxes.iter().find(|(k, _, _)| *k == Some(StatusSlot::ShowDesktop)).unwrap().2;
+        assert!(sd_small.2 < sd_box_w && sd_box_w < sd_big.2);
     }
 
     #[test]
