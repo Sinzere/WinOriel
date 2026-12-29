@@ -16,6 +16,12 @@ Each release on GitHub uses its section from this file as its notes.
 - Settings → General now has an **Open WinOriel at Login** switch backed by the Windows `HKCU\...\Run` key; it reflects
   and clears Task Manager's Startup apps disabled mark and stays independent of `config.json`.
 
+- Capsule app capsule now uses `Config.Pinned` as its single pin source: native Windows taskbar pins are imported once
+  (existing `Pinned` order kept first, new native pins appended, duplicate app identities merged) and never overwrite
+  the list afterwards. Drag to reorder within the pinned apps, drag an unpinned app icon into the pinned area or drop a
+  `.lnk`/`.exe` onto the app capsule to pin, and drag a pinned icon out of the capsule to unpin. Capsule right-click
+  menu now offers **Pin to Taskbar** / **Unpin from Taskbar** using the exact same logic.
+
 ### Fixed
 
 - Tray overflow (`^`) no longer shows Explorer / shell system icons such as the speaker (volume), network, battery or

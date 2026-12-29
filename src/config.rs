@@ -653,6 +653,22 @@ impl Config {
         self.extra.get(key).and_then(|v| v.as_str()).map(String::from)
     }
 
+    /// One-time capsule import of native taskbar pins. Existing `Pinned` entries keep their order first and
+    /// native shortcuts not already present are appended after them. Versioned marker in `extra`; skipped on
+    /// later launches, and never marked if the native shortcut folder cannot be read.
+    pub fn import_windows_taskbar_pins_once(&mut self) -> bool {
+        const MARKER: &str = "CapsulePinsImportV1";
+        if self.extra.contains_key(MARKER) {
+            return false;
+        }
+        let Some(shortcuts) = crate::shell::taskbar_ordered_pin_specs().or_else(crate::shell::taskbar_pin_specs) else {
+            return false;
+        };
+        self.pinned = import_pins_first(&self.pinned, &shortcuts);
+        self.extra.insert(MARKER.into(), Value::Bool(true));
+        true
+    }
+
     /// Mirror the native Windows taskbar pinned shortcuts into the capsule taskbar. Previously imported Windows
     /// pins are replaced with the current set (so stale pins do not linger and new pins appear), while WinOriel-only
     /// pins stay. Duplicates are merged using native shortcut identity (AUMID, normalized target exe and profile).
@@ -837,9 +853,35 @@ fn merge_taskbar_pins(pinned: &[String], shortcuts: &[String]) -> Vec<String> {
     merge_taskbar_pins_with(pinned, shortcuts, pin_identity)
 }
 
+/// Whether two launch specs refer to the same pinned app (AUMID, normalized exe/profile or special entry).
+pub fn pin_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || same_identity(&pin_identity(a), &pin_identity(b))
+}
+
+/// One-time import merge: existing pins stay in their exact order first; native shortcuts not already
+/// present by identity are appended in native order, with duplicate identities removed.
+fn import_pins_first(pinned: &[String], shortcuts: &[String]) -> Vec<String> {
+    import_pins_first_with(pinned, shortcuts, pin_identity)
+}
+
+fn import_pins_first_with(pinned: &[String], shortcuts: &[String], ident: impl Fn(&str) -> PinKey) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<PinKey> = Vec::new();
+    for s in pinned.iter().chain(shortcuts.iter()) {
+        let k = ident(s);
+        if seen.iter().any(|x| same_identity(x, &k)) {
+            continue;
+        }
+        seen.push(k);
+        out.push(s.clone());
+    }
+    out
+}
+
 /// Runtime capsule mirror: the native taskbar shortcuts in their display order, using a matching existing user
 /// pin spec when its app identity matches (so Explorer keeps its AppsFolder identity and running-window match).
-/// Never writes back to the config.
+/// Never writes back to the config. Legacy mirror, kept for reference after moving capsule to Config.Pinned.
+#[allow(dead_code)]
 pub fn mirror_taskbar_pins(pinned: &[String], shortcuts: &[String]) -> Vec<String> {
     mirror_taskbar_pins_with(pinned, shortcuts, pin_identity)
 }
@@ -1033,6 +1075,35 @@ mod tests {
             "winoriel:apps".to_string(),
             r"C:\Tools\notes.exe".to_string(),
         ]);
+    }
+
+    #[test]
+    fn capsule_import_keeps_existing_order_and_appends_native() {
+        let pinned = vec!["winoriel:apps".to_string(), r"C:\Pins\Chrome.lnk".to_string(), r"shell:AppsFolder\QQ".to_string()];
+        let shortcuts = vec![
+            r"C:\Pins\Chrome.lnk".to_string(),
+            r"C:\Pins\File Explorer.lnk".to_string(),
+            r"C:\Pins\QQ.lnk".to_string(),
+            r"C:\Pins\Notion.lnk".to_string(),
+        ];
+        let ident = |s: &str| -> PinKey {
+            let l = s.to_lowercase();
+            if l == "winoriel:apps" { return (None, None, None, Some("apps".into())); }
+            if l.ends_with("file explorer.lnk") { return (Some("explorer".into()), None, None, None); }
+            if l.ends_with("chrome.lnk") || l == "shell:appsfolder\\chrome" { return (Some("chrome".into()), None, None, None); }
+            if l.ends_with("qq.lnk") || l == "shell:appsfolder\\qq" { return (Some("qq".into()), None, None, None); }
+            (None, Some(l), None, None)
+        };
+        let out = import_pins_first_with(&pinned, &shortcuts, ident);
+        assert_eq!(out, vec![
+            "winoriel:apps".to_string(),
+            r"C:\Pins\Chrome.lnk".to_string(),
+            r"shell:AppsFolder\QQ".to_string(),
+            r"C:\Pins\File Explorer.lnk".to_string(),
+            r"C:\Pins\Notion.lnk".to_string(),
+        ]);
+        let again = import_pins_first_with(&out, &shortcuts, ident);
+        assert_eq!(again, out, "re-importing never duplicates pins");
     }
 
     #[test]

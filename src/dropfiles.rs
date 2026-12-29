@@ -28,6 +28,7 @@ use crate::dock::DockEv;
 pub enum Zone {
     Open,
     Trash,
+    Pin,
 }
 
 type Zones = Vec<(i32, i32, i32, i32, Zone)>;
@@ -42,7 +43,7 @@ pub fn set_zones(hwnd: HWND, z: Zones) {
 fn effect_at(hwnd: HWND, pt: &POINTL) -> DROPEFFECT {
     let zone = ZONES.with(|c| c.borrow().get(&(hwnd.0 as isize))?.iter().find(|r| pt.x >= r.0 && pt.x < r.2 && pt.y >= r.1 && pt.y < r.3).map(|r| r.4));
     match zone {
-        Some(Zone::Open) => DROPEFFECT_COPY,
+        Some(Zone::Open | Zone::Pin) => DROPEFFECT_COPY,
         Some(Zone::Trash) => DROPEFFECT_MOVE,
         None => DROPEFFECT_NONE,
     }

@@ -1081,6 +1081,9 @@ impl Dock {
     pub fn start(&mut self) {
         if self.capsule() {
             menubar::start_net_watch();
+            if self.main_dock() && self.cfg.import_windows_taskbar_pins_once() {
+                self.persist();
+            }
         }
         self.load_frost();
         if self.cfg.badges {
@@ -1766,15 +1769,9 @@ impl Dock {
             next.push(start);
         }
         let start_n = next.len();
-        // Capsule mode mirrors the native Windows taskbar pins in their real order at runtime; it never writes
-        // that order into Config.Pinned. Classic mode keeps using the configured pins unchanged.
-        let pin_specs = if capsule {
-            crate::shell::taskbar_ordered_pin_specs()
-                .map(|shortcuts| crate::config::mirror_taskbar_pins(&self.cfg.pinned, &shortcuts))
-                .unwrap_or_else(|| self.cfg.pinned.clone())
-        } else {
-            self.cfg.pinned.clone()
-        };
+        // Both capsule and classic dock read Config.Pinned; capsule imports native taskbar pins once on start
+        // and afterwards owns its own pin list, so drag and right-click edits apply immediately and persist.
+        let pin_specs = self.cfg.pinned.clone();
         for spec in pin_specs {
             // Capsule taskbar: the Launchpad/Apps button lives in the status capsule; keep its nine-grid
             // icon out of the app icon capsule.
@@ -2156,6 +2153,19 @@ impl Dock {
         self.wake();
     }
 
+    /// Start button plus the consecutive pinned apps that follow it in capsule mode.
+    fn capsule_pinned_end(&self) -> usize {
+        let mut n = 0;
+        for it in &self.items {
+            if it.start || it.pinned() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+
     /// Called every frame while an item is pressed: start a drag, follow it, reorder pinned items.
     fn track_drag(&mut self) {
         let Some(key) = self.pressed.clone() else { return };
@@ -2164,10 +2174,15 @@ impl Dock {
             return;
         };
         let (mx, my) = self.cursor();
+        let capsule = self.capsule();
         if !self.dragging {
             let (dx, dy) = ((mx - self.press_pt.0).abs(), (my - self.press_pt.1).abs());
-            // Capsule order follows the native Windows taskbar; reordering it here cannot change that order.
-            if !self.capsule() && self.items[from].pinned() && (dx > 8.0 || dy > 8.0) {
+            let draggable = if capsule {
+                self.items[from].is_app() && self.items[from].launch.is_some()
+            } else {
+                self.items[from].pinned()
+            };
+            if draggable && (dx > 8.0 || dy > 8.0) {
                 self.dragging = true;
             } else {
                 return;
@@ -2180,10 +2195,11 @@ impl Dock {
             DockEdge::Left => mx > px + pw + 60.0,
             DockEdge::Right => mx < px - 60.0,
         };
+        let pinned_end = if capsule { self.capsule_pinned_end() } else { self.items.len() };
         // reorder as the dragged icon passes a neighbour's centre
-        for oi in 0..self.items.len() {
+        for oi in 0..pinned_end {
             let other = &self.items[oi];
-            if oi == from || !other.pinned() || other.leaving {
+            if from >= pinned_end || oi == from || !other.pinned() || other.leaving {
                 continue;
             }
             let c = other.x + other.size / 2.0;
@@ -2234,7 +2250,27 @@ impl Dock {
         let idx = self.index_of(&key)?;
         if self.dragging {
             self.dragging = false;
-            if self.drag_out {
+            if self.capsule() {
+                let spec = self.items[idx].launch.clone();
+                if self.drag_out {
+                    if self.items[idx].pinned() {
+                        self.unpin(idx);
+                    }
+                } else if self.items[idx].pinned() {
+                    let visible: Vec<String> = self.items[..self.capsule_pinned_end()].iter()
+                        .filter(|i| i.pinned() && !i.leaving).filter_map(|i| i.launch.clone()).collect();
+                    self.cfg.pinned = merged_pinned_order(&self.cfg.pinned, &visible);
+                    self.persist();
+                    self.refresh(true);
+                } else if let Some(s) = spec {
+                    let insert = self.items[1..self.capsule_pinned_end()].iter()
+                        .filter(|i| i.pinned() && !i.leaving).filter(|i| i.x + i.size / 2.0 < self.drag_x).count();
+                    if self.pin_at(&s, insert) {
+                        self.refresh(true);
+                    }
+                }
+                self.wake();
+            } else if self.drag_out {
                 self.unpin(idx);
             } else {
                 let visible: Vec<String> = self.items.iter().filter(|i| i.pinned() && !i.leaving).filter_map(|i| i.launch.clone()).collect();
@@ -2391,7 +2427,7 @@ impl Dock {
 
     fn unpin(&mut self, i: usize) {
         let Some(l) = self.items[i].launch.clone() else { return };
-        self.cfg.pinned.retain(|p| !eq_ic(p, &l));
+        self.cfg.pinned.retain(|p| !crate::config::pin_eq(p, &l));
         self.persist();
         self.items[i].leaving = true;
         self.refresh(false);
@@ -2399,22 +2435,29 @@ impl Dock {
 
     /// Keep an app (shell:AppsFolder\… or a path) in the dock, at the end of the pinned ones.
     pub fn pin(&mut self, spec: &str) {
-        if self.cfg.pinned.iter().any(|p| eq_ic(p, spec)) {
-            return;
+        if self.pin_at(spec, self.cfg.pinned.len()) {
+            self.refresh(true);
+            self.wake();
         }
-        self.cfg.pinned.push(spec.to_string());
+    }
+
+    /// Insert a new pin at `index` in `Config.Pinned` unless the same app identity is already pinned.
+    fn pin_at(&mut self, spec: &str, index: usize) -> bool {
+        if spec.trim().is_empty() || self.cfg.pinned.iter().any(|p| crate::config::pin_eq(p, spec)) {
+            return false;
+        }
+        let at = index.min(self.cfg.pinned.len());
+        self.cfg.pinned.insert(at, spec.to_string());
         self.persist();
-        self.refresh(true);
-        self.wake();
+        true
     }
 
     fn keep(&mut self, i: usize) {
         let Some(l) = self.items[i].launch.clone() else { return };
-        self.cfg.pinned.push(l);
-        self.persist();
-        // it reappears as a pinned item right away, in the same spot of the running list's order
-        self.items.remove(i);
-        self.refresh(true);
+        if self.pin_at(&l, self.cfg.pinned.len()) {
+            self.refresh(true);
+            self.wake();
+        }
     }
 
     fn context_menu(&mut self) -> Option<Act> {
@@ -2520,9 +2563,9 @@ impl Dock {
                         add(Entry::item("Remove from Recents"), Some(Do::ForgetRecent));
                     }
                     if it.pinned() {
-                        add(Entry::item("Remove from Dock"), Some(Do::Unpin));
+                        add(Entry::item(if self.capsule() { "Unpin from Taskbar" } else { "Remove from Dock" }), Some(Do::Unpin));
                     } else if it.launch.is_some() {
-                        add(Entry::item("Keep in Dock"), Some(Do::Keep));
+                        add(Entry::item(if self.capsule() { "Pin to Taskbar" } else { "Keep in Dock" }), Some(Do::Keep));
                     }
                     if it.exe.as_ref().is_some_and(|e| std::path::Path::new(e).exists()) {
                         add(Entry::item("Show in Explorer"), Some(Do::Explorer));
@@ -2719,9 +2762,32 @@ impl Dock {
     }
 
     /// Files dropped on an icon: open them with that app, or put them in the Recycle Bin on the Trash.
+    /// In capsule mode, dropping app shortcuts or executables into the app capsule pins them to Config.Pinned.
     fn drop_files(&mut self, files: &[String], x: i32, y: i32) {
         self.wake();
         let (mx, my) = (x as f64 / self.dpi - self.win_x(), y as f64 / self.dpi - self.win_y());
+        if self.capsule() && files.iter().all(|f| {
+            let l = f.to_lowercase();
+            l.ends_with(".lnk") || l.ends_with(".exe")
+        }) {
+            let (px, py, pw, ph) = self.plate_box();
+            if mx >= px - 12.0 && mx <= px + pw + 12.0 && my >= py - 60.0 && my <= py + ph + 12.0 {
+                let mut at = self.items[1..self.capsule_pinned_end()].iter()
+                    .filter(|i| i.pinned() && !i.leaving).filter(|i| i.x + i.size / 2.0 < mx).count();
+                let mut added = false;
+                for f in files {
+                    if self.pin_at(f, at) {
+                        at += 1;
+                        added = true;
+                    }
+                }
+                if added {
+                    self.refresh(true);
+                    self.wake();
+                }
+                return;
+            }
+        }
         let Some(i) = self.item_at(self.along(mx, my)) else { return };
         let it = &mut self.items[i];
         if it.trash {
@@ -3047,7 +3113,7 @@ impl Dock {
                 DockEdge::Right => px + pw,
             };
             let win_h = self.win_h;
-            let zones = self.items.iter()
+            let mut zones: Vec<_> = self.items.iter()
                 .filter(|it| !it.leaving && !it.stack && !it.folder && (it.trash || it.launch.is_some() || it.exe.is_some() || it.aumid.is_some()))
                 .map(|it| {
                     let g = gap / 2.0;
@@ -3074,6 +3140,16 @@ impl Dock {
                     )
                 })
                 .collect();
+            if self.capsule() {
+                // Icon cells come first (open-with); the surrounding app capsule pins dropped shortcuts.
+                zones.push((
+                    ((wx + px - 12.0 + ox) * d).round() as i32,
+                    ((wy + py - 60.0 + oy) * d).round() as i32,
+                    ((wx + px + pw + 12.0 + ox) * d).round() as i32,
+                    ((wy + py + ph + 12.0 + oy) * d).round() as i32,
+                    Zone::Pin,
+                ));
+            }
             crate::dropfiles::set_zones(self.hwnd, zones);
         }
 
@@ -4025,7 +4101,7 @@ impl Dock {
                 if self.main_dock() && self.cfg.hide_taskbar {
                     taskbar::keep_hidden();
                 }
-                if !self.hidden {
+                if !self.hidden && !self.dragging {
                     crate::ensure_no_activate(self.hwnd);
                     self.refresh(false);
                     // safety net for window changes no event told us about
