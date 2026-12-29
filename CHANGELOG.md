@@ -21,6 +21,11 @@ Each release on GitHub uses its section from this file as its notes.
   the list afterwards. Drag to reorder within the pinned apps, drag an unpinned app icon into the pinned area or drop a
   `.lnk`/`.exe` onto the app capsule to pin, and drag a pinned icon out of the capsule to unpin. Capsule right-click
   menu now offers **Pin to Taskbar** / **Unpin from Taskbar** using the exact same logic.
+- Settings gains a dedicated **Style** page for capsule plates: seven preset combinations (**Classic Black**,
+  **Graphite**, **Deep Blue**, **Night Purple**, **Clear Glass**, **Cream Frost**, **Mist Glass**), a **Glass background**
+  switch (frosted live backdrop) vs solid fill, colour swatches with a custom colour picker, and an opacity slider
+  (solid mode) or colour strength slider (glass mode). Text and vector status icons switch between white and dark
+  automatically to stay readable on light backgrounds.
 
 ### Changed
 

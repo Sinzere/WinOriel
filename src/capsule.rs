@@ -449,11 +449,17 @@ fn draw_text(
     cy: f32,
     dpi: f32,
     opacity: f32,
+    theme: CapsuleTheme,
 ) {
     if text.is_empty() {
         return;
     }
-    let Some(pix) = gfx::smooth_text(text, f) else { return };
+    let pix = if theme.light_fg {
+        gfx::smooth_text(text, f)
+    } else {
+        gfx::text_ex(text, f, theme.fg)
+    };
+    let Some(pix) = pix else { return };
     let y = cy - pix.height() as f32 / dpi / 2.0;
     let tf = origin.pre_translate(x as f32, y).pre_scale(1.0 / dpi, 1.0 / dpi);
     let pp = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
@@ -509,27 +515,26 @@ fn draw_ime_icon(pm: &mut PixmapMut, origin: Transform, left: f32, cy: f32, icon
 #[derive(Clone, Copy)]
 struct IconScale {
     sc: f32,
-    glyph_px: u32,
+    theme: CapsuleTheme,
 }
 
 impl IconScale {
-    fn new(scale: f64, dpi: f64) -> Self {
-        let s = norm_scale(scale);
-        Self { sc: s as f32, glyph_px: (30.0 * s * dpi).round().max(1.0) as u32 }
+    fn new(theme: CapsuleTheme, _dpi: f64) -> Self {
+        let s = norm_scale(theme.scale);
+        Self { sc: s as f32, theme }
     }
 }
 
 fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item, net: Net, is: IconScale) {
     // Draw all shapes in base (unscaled) offsets from the slot's left-center; the transform applies `scale` to both
     // geometry and stroke widths, so the vector details never drift from their 1.0 layout.
-    let glyph_px = is.glyph_px;
     let sc = is.sc;
     let tf = tf.pre_translate(left, cy).pre_scale(sc, sc);
     let left = 0.0f32;
     let cy = 0.0f32;
     let cx = left + (ICON_SIZE / 2.0) as f32;
     let top = cy - (ICON_SIZE / 2.0) as f32;
-    let white = Color::from_rgba8(255, 255, 255, 246);
+    let white = is.theme.fg_color(246);
     match item.icon {
         IconKind::Cpu => {
             let blue = Color::from_rgba8(255, 132, 10, 255); // RGB (10, 132, 255)
@@ -562,10 +567,10 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
             let (bx, by) = (left, cy - bh / 2.0);
             let st = Stroke { width: 1.35, line_cap: LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
             if let Some(outline) = gfx::rrect(bx + 0.7, by + 0.7, bw - 1.4, bh - 1.4, 2.4) {
-                stroke(pm, &outline, tf, Color::from_rgba8(255, 255, 255, 0xC8), &st);
+                stroke(pm, &outline, tf, is.theme.fg_color(0xC8), &st);
             }
             if let Some(nub) = gfx::rrect(bx + bw + 0.2, cy - 2.1, 2.0, 4.2, 1.0) {
-                fill(pm, &nub, tf, Color::from_rgba8(255, 255, 255, 0xC8));
+                fill(pm, &nub, tf, is.theme.fg_color(0xC8));
             }
             if let Some(b) = &item.battery {
                 let pct = f32::from(b.percent.min(100)) / 100.0;
@@ -577,7 +582,7 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
                 } else if b.percent <= 20 && !b.plugged_in {
                     Color::from_rgba8(0x0A, 0x9F, 0xFF, 255)
                 } else {
-                    Color::from_rgba8(255, 255, 255, 0xF0)
+                    is.theme.fg_color(0xF0)
                 };
                 if iw > 0.05 {
                     if let Some(level) = gfx::rrect(bx + 2.5, by + 2.5, iw, bh - 5.0, 1.2) {
@@ -595,7 +600,7 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
                     pb.line_to(cx0 + 0.2, cy0 - 0.6);
                     pb.close();
                     if let Some(bolt) = pb.finish() {
-                        fill(pm, &bolt, tf, Color::from_rgba8(255, 255, 255, 255));
+                        fill(pm, &bolt, tf, is.theme.fg_color(255));
                     }
                 }
             }
@@ -603,11 +608,11 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
         IconKind::Clock => {}
         IconKind::Ai => {
             if let Some((pct, live)) = item.ai {
-                draw_ai_ring(pm, tf, left + 7.0, cy, 6.0, pct, live);
+                draw_ai_ring(pm, tf, (left + 7.0, cy, 6.0), pct, live, is.theme);
             }
         }
-        IconKind::Wifi => draw_net(pm, tf, left, cy, net, glyph_px),
-        IconKind::Cc => draw_gear(pm, tf, left, cy, glyph_px),
+        IconKind::Wifi => draw_net(pm, tf, left, cy, net, is),
+        IconKind::Cc => draw_gear(pm, tf, left, cy, is.theme),
         IconKind::ShowDesktop => {
             // Crisp white ring centred in the 14 DIP slot (local base coords under the icon transform).
             let st = Stroke { width: 1.5, line_cap: LineCap::Round, ..Default::default() };
@@ -619,7 +624,7 @@ fn draw_icon(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, item: &Item,
     }
 }
 
-fn draw_ai_ring(pm: &mut PixmapMut, tf: Transform, cx: f32, cy: f32, r: f32, pct: Option<f64>, live: bool) {
+fn draw_ai_ring(pm: &mut PixmapMut, tf: Transform, (cx, cy, r): (f32, f32, f32), pct: Option<f64>, live: bool, theme: CapsuleTheme) {
     let ring = |pm: &mut PixmapMut, from: f32, to: f32, color: Color| {
         let mut pb = PathBuilder::new();
         let n = ((to - from) / 0.12).ceil().max(2.0) as usize;
@@ -634,44 +639,48 @@ fn draw_ai_ring(pm: &mut PixmapMut, tf: Transform, cx: f32, cy: f32, r: f32, pct
         }
     };
     let tau = std::f32::consts::TAU;
-    ring(pm, 0.0, tau, Color::from_rgba8(255, 255, 255, 0x55));
+    ring(pm, 0.0, tau, theme.fg_color(0x55));
     if let Some(p) = pct.filter(|p| *p > 0.0) {
         let (r_, g, b) = crate::fly_ai::level(p);
         ring(pm, 0.0, tau * (p.min(100.0) / 100.0) as f32, Color::from_rgba8(b, g, r_, 255));
     }
     if live {
         if let Some(c) = PathBuilder::from_circle(cx, cy, 2.2) {
-            fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 0xF0));
+            fill(pm, &c, tf, theme.fg_color(0xF0));
         }
     }
 }
 
-fn draw_net(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, net: Net, glyph_px: u32) {
+fn draw_net(pm: &mut PixmapMut, tf: Transform, left: f32, cy: f32, net: Net, is: IconScale) {
     let (w, h) = (17.0, 12.5);
     let y = cy - h / 2.0;
+    let theme = is.theme;
     match net {
-        Net::Wired => draw_glyph_shape(pm, tf, "\u{E839}", left, cy, glyph_px),
-        Net::Wifi(b) => draw_wifi(pm, tf, left, y, w, h, b, false),
+        Net::Wired => draw_glyph_shape(pm, tf, "\u{E839}", left, cy, theme),
+        Net::Wifi(b) => draw_wifi(pm, tf, left, y, w, h, b, false, theme),
         Net::WifiLimited => {
-            draw_wifi(pm, tf, left, y, w, h, 0, true);
-            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
+            draw_wifi(pm, tf, left, y, w, h, 0, true, theme);
+            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h, theme);
         }
         Net::WiredLimited => {
-            draw_glyph_shape(pm, tf, "\u{E839}", left, cy, glyph_px);
-            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h);
+            draw_glyph_shape(pm, tf, "\u{E839}", left, cy, theme);
+            draw_bang(pm, tf, left + w + (NET_BANG * 0.55) as f32, y, h, theme);
         }
-        Net::Off => draw_wifi_slashed(pm, tf, left, y, w, h),
+        Net::Off => draw_wifi_slashed(pm, tf, left, y, w, h, theme),
     }
 }
 
-fn draw_glyph_shape(pm: &mut PixmapMut, tf: Transform, ch: &str, x: f32, cy: f32, glyph_px: u32) {
+fn draw_glyph_shape(pm: &mut PixmapMut, tf: Transform, ch: &str, x: f32, cy: f32, theme: CapsuleTheme) {
     // Rasterized at the scaled physical pixel size and drawn through the base-DIP transform so it stays crisp.
-    let Some(pix) = gfx::smooth_text(ch, Font { face: gfx::ICONS, px: glyph_px as i32, weight: 400 }) else { return };
+    let px = (30.0 * norm_scale(theme.scale)).round().max(1.0) as i32;
+    let font = Font { face: gfx::ICONS, px, weight: 400 };
+    let pix = if theme.light_fg { gfx::smooth_text(ch, font) } else { gfx::text_ex(ch, font, theme.fg) };
+    let Some(pix) = pix else { return };
     let s = 15.0 / pix.height() as f32;
     pm.draw_pixmap(0, 0, pix.as_ref(), &PixmapPaint::default(), tf.pre_translate(x, cy - 7.5).pre_scale(s, s), None);
 }
 
-fn draw_wifi(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
+fn draw_wifi(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool, theme: CapsuleTheme) {
     // Windows 11 Wi-Fi: three concentric arcs over the dot, with missing bars dimmed.
     let (cx, cy) = (x + w / 2.0, y + h * 0.92);
     let width = (h * 0.15).max(1.2);
@@ -686,17 +695,17 @@ fn draw_wifi(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32, 
         pb.cubic_to(x0 + k * s45, y0 - k * s45, x1 - k * s45, y0 - k * s45, x1, y0);
         let lit = !off && bars >= i;
         if let Some(p) = pb.finish() {
-            stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, if lit { 255 } else { 0x4D }), &st);
+            stroke(pm, &p, tf, theme.fg_color(if lit { 255 } else { 0x4D }), &st);
         }
     }
     let dot = (h * 0.11).max(1.2);
     if let Some(c) = PathBuilder::from_circle(cx, cy - dot, dot) {
-        fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, if !off && bars >= 1 { 255 } else { 0x4D }));
+        fill(pm, &c, tf, theme.fg_color(if !off && bars >= 1 { 255 } else { 0x4D }));
     }
 }
 
-fn draw_wifi_slashed(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32) {
-    draw_wifi(pm, tf, x, y, w, h, 0, true);
+fn draw_wifi_slashed(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, h: f32, theme: CapsuleTheme) {
+    draw_wifi(pm, tf, x, y, w, h, 0, true, theme);
     let width = (h * 0.14).max(1.2);
     let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
     let (cx, s) = (x + w / 2.0, h * 0.45);
@@ -704,29 +713,29 @@ fn draw_wifi_slashed(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, w: f32, 
     pb.move_to(cx - s, y + h * 0.02);
     pb.line_to(cx + s, y + h * 1.0);
     if let Some(p) = pb.finish() {
-        stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, 255), &st);
+        stroke(pm, &p, tf, theme.fg_color(255), &st);
     }
 }
 
-fn draw_bang(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, h: f32) {
+fn draw_bang(pm: &mut PixmapMut, tf: Transform, x: f32, y: f32, h: f32, theme: CapsuleTheme) {
     let width = (h * 0.16).max(1.4);
     let st = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
     let mut pb = PathBuilder::new();
     pb.move_to(x, y + h * 0.12);
     pb.line_to(x, y + h * 0.58);
     if let Some(p) = pb.finish() {
-        stroke(pm, &p, tf, Color::from_rgba8(255, 255, 255, 255), &st);
+        stroke(pm, &p, tf, theme.fg_color(255), &st);
     }
     if let Some(c) = PathBuilder::from_circle(x, y + h * 0.86, width * 0.62) {
-        fill(pm, &c, tf, Color::from_rgba8(255, 255, 255, 255));
+        fill(pm, &c, tf, theme.fg_color(255));
     }
 }
 
-fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32, scale: f64) {
+fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32, theme: CapsuleTheme) {
     // Soft "temporarily disabled" cross drawn with round vector strokes so it is crisp at any DPI.
-    let s = norm_scale(scale) as f32;
+    let s = norm_scale(theme.scale) as f32;
     let st = Stroke { width: 1.6 * s, line_cap: LineCap::Round, ..Default::default() };
-    let col = Color::from_rgba8(255, 255, 255, 0xA8);
+    let col = theme.fg_color(0xA8);
     let r = 4.6 * s;
     for (x0, y0, x1, y1) in [(cx - r, cy - r, cx + r, cy + r), (cx - r, cy + r, cx + r, cy - r)] {
         let mut pb = PathBuilder::new();
@@ -738,9 +747,11 @@ fn draw_disabled_cross(pm: &mut PixmapMut, origin: Transform, cx: f32, cy: f32, 
     }
 }
 
-fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32, glyph_px: u32) {
+fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32, theme: CapsuleTheme) {
     // Segoe Fluent Icons gear centred in the 17 DIP slot (same visual size as neighbouring icons).
-    let Some(pix) = gfx::smooth_text("\u{E713}", Font { face: gfx::ICONS, px: glyph_px as i32, weight: 400 }) else { return };
+    let font = Font { face: gfx::ICONS, px: (30.0 * norm_scale(theme.scale)).round().max(1.0) as i32, weight: 400 };
+    let pix = if theme.light_fg { gfx::smooth_text("\u{E713}", font) } else { gfx::text_ex("\u{E713}", font, theme.fg) };
+    let Some(pix) = pix else { return };
     let s = 15.0 / pix.height() as f32;
     let w = pix.width() as f32 * s;
     let gx = x + (17.0 - w) / 2.0;
@@ -748,14 +759,72 @@ fn draw_gear(pm: &mut PixmapMut, tf: Transform, x: f32, cy: f32, glyph_px: u32) 
     pm.draw_pixmap(0, 0, pix.as_ref(), &paint, tf.pre_translate(gx, cy - 7.5).pre_scale(s, s), None);
 }
 
-/// Paint the near-black translucent capsule background for `[x, y, w, h]` in DIPs through `base`.
-pub fn draw_capsule(pm: &mut PixmapMut, base: Transform, x: f32, y: f32, w: f32, h: f32) {
+/// Perceived brightness (0..1) of an sRGB colour using Rec.601 luma weights.
+pub fn rel_luminance(rgb: (u8, u8, u8)) -> f32 {
+    (0.299 * f32::from(rgb.0) + 0.587 * f32::from(rgb.1) + 0.114 * f32::from(rgb.2)) / 255.0
+}
+
+/// Whether foreground text/icons should be light on a background of this effective luminance.
+pub fn light_fg_for_lum(lum: f32) -> bool {
+    lum < 0.5
+}
+
+/// Subsampled average luminance of a pixmap (bytes are BGRA on the dock surface).
+pub fn pixmap_lum(pm: &Pixmap) -> f32 {
+    let d = pm.data();
+    if d.is_empty() {
+        return 0.5;
+    }
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for px in d.chunks_exact(4).step_by(31) {
+        let (b, g, r) = (px[0] as u64, px[1] as u64, px[2] as u64);
+        sum += (299 * r + 587 * g + 114 * b) / 1000;
+        n += 1;
+    }
+    (sum as f32 / n.max(1) as f32) / 255.0
+}
+
+/// Capsule plate theme: solid fill or glass already painted by the dock, plus foreground colour.
+#[derive(Clone, Copy)]
+pub struct CapsuleTheme {
+    pub glass: bool,
+    pub bg: (u8, u8, u8),
+    pub alpha: f32,
+    pub fg: (u8, u8, u8),
+    pub light_fg: bool,
+    pub scale: f64,
+}
+
+impl Default for CapsuleTheme {
+    fn default() -> Self {
+        // Matches the classic near-black pill: RGB (9, 10, 12) at ~91% alpha, white text.
+        Self { glass: false, bg: (9, 10, 12), alpha: 0.91, fg: (255, 255, 255), light_fg: true, scale: 1.0 }
+    }
+}
+
+impl CapsuleTheme {
+    /// `Color` for the BGRA surface: bytes come out BGRA.
+    pub fn fg_color(self, alpha: u8) -> Color {
+        Color::from_rgba8(self.fg.2, self.fg.1, self.fg.0, alpha)
+    }
+}
+
+/// Paint the solid capsule background for `[x, y, w, h]` in DIPs through `base`. In glass mode the
+/// frosted backdrop is painted by `dock` beforehand and this only adds a thin rim.
+pub fn draw_capsule(pm: &mut PixmapMut, base: Transform, x: f32, y: f32, w: f32, h: f32, theme: CapsuleTheme) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
     let Some(pill) = gfx::rrect(x, y, w, h, h / 2.0) else { return };
-    // (b, g, r, a): RGB (9, 10, 12) at ~91% alpha; flat fill, no border, gloss or shadow.
-    fill(pm, &pill, base, Color::from_rgba8(12, 10, 9, 232));
+    if !theme.glass {
+        let a = (theme.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        fill(pm, &pill, base, Color::from_rgba8(theme.bg.2, theme.bg.1, theme.bg.0, a));
+    } else {
+        let st = Stroke { width: 1.0, ..Default::default() };
+        let rim = if theme.light_fg { Color::from_rgba8(255, 255, 255, 0x28) } else { Color::from_rgba8(0, 0, 0, 0x18) };
+        stroke(pm, &pill, base, rim, &st);
+    }
 }
 
 /// Paint the computer resource capsule (CPU and memory) at `(x, y)` in DIPs.
@@ -773,20 +842,20 @@ pub struct StatusCapsulePaint<'a> {
     pub opts: &'a StatusOptions,
     pub net: Net,
     pub dpi: f64,
-    pub scale: f64,
+    pub theme: CapsuleTheme,
     pub hover: Option<StatusSlot>,
     pub pos: &'a [(f64, f64)],
 }
 
-pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleRect, stats: &SystemStats, dpi: f64, pos: &[(f64, f64)], scale: f64) {
+pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleRect, stats: &SystemStats, dpi: f64, pos: &[(f64, f64)], theme: CapsuleTheme) {
     let CapsuleRect { x, y, w: pill_w, h } = rect;
     let dpi = dpi.max(0.5);
-    let s = norm_scale(scale);
+    let s = norm_scale(theme.scale);
     let list = resource_items(stats);
     if list.is_empty() {
         return;
     }
-    draw_capsule(pm, base, x, y, pill_w, h);
+    draw_capsule(pm, base, x, y, pill_w, h, theme);
     let origin = base.pre_translate(x, y);
     let cy = h / 2.0;
     let dpi32 = dpi as f32;
@@ -797,7 +866,7 @@ pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleR
         fallback = resource_item_boxes(stats, dpi, s);
         &fallback
     };
-    let is = IconScale::new(s, dpi);
+    let is = IconScale::new(theme, dpi);
     for (i, item) in list.iter().enumerate() {
         let (cx, w) = boxes[i];
         draw_icon(pm, origin, cx as f32, cy, item, Net::Off, is);
@@ -806,17 +875,17 @@ pub fn draw_resource_capsule(pm: &mut PixmapMut, base: Transform, rect: CapsuleR
         for text in &item.texts {
             // Right-align inside the reserved slot: the number's end stays pinned even when its glyphs change.
             let tx = right - text_width_dip(text, f, dpi);
-            draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
+            draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA, theme);
         }
     }
 }
 
 /// Paint the device status capsule with the given pill rect and currently displayed (animated) item positions.
 pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsulePaint<'_>) {
-    let StatusCapsulePaint { rect: CapsuleRect { x, y, w: pill_w, h }, stats, opts, net: nets, dpi, scale, hover, pos } = *p;
+    let StatusCapsulePaint { rect: CapsuleRect { x, y, w: pill_w, h }, stats, opts, net: nets, dpi, theme, hover, pos } = *p;
     let dpi = dpi.max(0.5);
-    let s = norm_scale(scale);
-    draw_capsule(pm, base, x, y, pill_w, h);
+    let s = norm_scale(theme.scale);
+    draw_capsule(pm, base, x, y, pill_w, h, theme);
 
     let list = items(stats, opts, nets);
     let origin = base.pre_translate(x, y);
@@ -830,14 +899,14 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
         &fallback
     };
 
-    let is = IconScale::new(s, dpi);
+    let is = IconScale::new(theme, dpi);
     for (i, item) in list.iter().enumerate() {
         let (cx, w) = boxes[i];
         if let Some(slot) = item.slot {
             if hover == Some(slot) {
                 let pad = (SLOT_PAD * s) as f32;
                 if let Some(pill) = gfx::rrect((cx as f32) - pad, cy - (15.0 * s) as f32, (w as f32) + pad * 2.0, (30.0 * s) as f32, (8.0 * s) as f32) {
-                    fill(pm, &pill, origin, Color::from_rgba8(255, 255, 255, 0x26));
+                    fill(pm, &pill, origin, theme.fg_color(0x26));
                 }
             }
         }
@@ -849,7 +918,7 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
                 let right = cx + w;
                 for text in &item.texts {
                     let tx = right - text_width_dip(text, f, dpi);
-                    draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA);
+                    draw_text(pm, origin, text, f, tx, cy, dpi32, VALUE_ALPHA, theme);
                 }
             }
             IconKind::Battery => {
@@ -857,31 +926,31 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 if !text.is_empty() {
                     let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
-                    draw_text(pm, origin, text, f, cx + (BATTERY_W + ICON_GAP) * s, cy, dpi32, VALUE_ALPHA);
+                    draw_text(pm, origin, text, f, cx + (BATTERY_W + ICON_GAP) * s, cy, dpi32, VALUE_ALPHA, theme);
                 }
             }
             IconKind::Clock => {
                 let f = font(TEXT_SIZE * s, CLOCK_WEIGHT, dpi);
                 let date = item.texts.first().map(String::as_str).unwrap_or("");
-                draw_text(pm, origin, date, f, cx, cy, dpi32, CLOCK_DATE_ALPHA);
+                draw_text(pm, origin, date, f, cx, cy, dpi32, CLOCK_DATE_ALPHA, theme);
                 let time = item.texts.get(1).map(String::as_str).unwrap_or("");
                 let tx = cx + text_width_dip(date, f, dpi) + CLOCK_GAP * s;
-                draw_text(pm, origin, time, f, tx, cy, dpi32, CLOCK_TIME_ALPHA);
+                draw_text(pm, origin, time, f, tx, cy, dpi32, CLOCK_TIME_ALPHA, theme);
             }
             IconKind::Tray | IconKind::Apps | IconKind::Search => {
                 let f = glyph_font(if item.icon == IconKind::Tray { 11.0 } else { GLYPH_PX } * s, dpi);
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
-                draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+                draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA, theme);
             }
             IconKind::Ime => {
                 if item.disabled {
-                    draw_disabled_cross(pm, origin, (cx + w / 2.0) as f32, cy, s);
+                    draw_disabled_cross(pm, origin, (cx + w / 2.0) as f32, cy, theme);
                 } else if let Some(icon) = &item.ime_icon {
                     draw_ime_icon(pm, origin, cx as f32, cy, icon, dpi, s);
                 } else {
                     let f = font(TEXT_SIZE * s, 500, dpi);
                     let text = item.texts.first().map(String::as_str).unwrap_or("");
-                    draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA);
+                    draw_text(pm, origin, text, f, cx, cy, dpi32, VALUE_ALPHA, theme);
                 }
             }
             IconKind::Ai => {
@@ -889,7 +958,7 @@ pub fn draw_status_capsule(pm: &mut PixmapMut, base: Transform, p: &StatusCapsul
                 let text = item.texts.first().map(String::as_str).unwrap_or("");
                 if !text.is_empty() {
                     let f = font(TEXT_SIZE * s, VALUE_WEIGHT, dpi);
-                    draw_text(pm, origin, text, f, cx + 19.0 * s, cy, dpi32, VALUE_ALPHA);
+                    draw_text(pm, origin, text, f, cx + 19.0 * s, cy, dpi32, VALUE_ALPHA, theme);
                 }
             }
             IconKind::Wifi | IconKind::Cc | IconKind::ShowDesktop => {
@@ -1185,14 +1254,14 @@ mod tests {
         let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
         pm.fill(Color::from_rgba8(96, 86, 72, 255));
         let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(pad as f32, pad as f32);
-        draw_resource_capsule(&mut pm.as_mut(), base, CapsuleRect { x: 0.0, y: 0.0, w: rw as f32, h: CAPSULE_HEIGHT as f32 }, &s, dpi, &[], 1.0);
+        draw_resource_capsule(&mut pm.as_mut(), base, CapsuleRect { x: 0.0, y: 0.0, w: rw as f32, h: CAPSULE_HEIGHT as f32 }, &s, dpi, &[], CapsuleTheme::default());
         let paint = StatusCapsulePaint {
             rect: CapsuleRect { x: (rw + CAPSULE_GAP) as f32, y: 0.0, w: w as f32, h: CAPSULE_HEIGHT as f32 },
             stats: &s,
             opts: &opts,
             net: Net::Wifi(3),
             dpi,
-            scale: 1.0,
+            theme: CapsuleTheme::default(),
             hover: Some(StatusSlot::Battery),
             pos: &[],
         };
@@ -1273,12 +1342,37 @@ mod tests {
                 opts: &opts,
                 net: Net::Wifi(3),
                 dpi: 1.5,
-                scale: sc,
+                theme: CapsuleTheme { scale: sc, ..CapsuleTheme::default() },
                 hover: Some(StatusSlot::Battery),
                 pos: &boxes_local,
             };
             draw_status_capsule(&mut pm.as_mut(), base, &paint);
             assert!(pm.data().iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn capsule_theme_solid_fill_and_glass_rim_paint() {
+        let mut pm = tiny_skia::Pixmap::new(120, 40).unwrap();
+        let base = Transform::from_scale(1.0, 1.0);
+        let light = CapsuleTheme { bg: (245, 243, 240), alpha: 1.0, fg: (20, 22, 26), light_fg: false, ..CapsuleTheme::default() };
+        draw_capsule(&mut pm.as_mut(), base, 0.0, 0.0, 100.0, 38.0, light);
+        let idx = (19 * 120 + 50) * 4;
+        assert!(pm.data()[idx] >= 240 && pm.data()[idx + 1] >= 240, "solid fill colour reaches the plate");
+
+        // Glass mode must not paint an opaque solid fill over the already-painted glass behind it.
+        let mut glass_pm = tiny_skia::Pixmap::new(120, 40).unwrap();
+        glass_pm.fill(Color::from_rgba8(100, 120, 140, 255));
+        let before = glass_pm.data().to_vec();
+        let glass = CapsuleTheme { glass: true, alpha: 0.5, ..light };
+        draw_capsule(&mut glass_pm.as_mut(), base, 0.0, 0.0, 100.0, 38.0, glass);
+        assert_eq!(&glass_pm.data()[idx..idx + 4], &before[idx..idx + 4], "glass interior untouched by draw_capsule");
+    }
+
+    #[test]
+    fn luminance_picks_readable_foreground() {
+        assert!(light_fg_for_lum(rel_luminance((9, 10, 12))));
+        assert!(!light_fg_for_lum(rel_luminance((245, 243, 240))));
+        assert!(light_fg_for_lum(rel_luminance((20, 40, 90))));
     }
 }

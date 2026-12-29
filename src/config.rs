@@ -15,6 +15,14 @@ pub struct Config {
     pub dock_style: String,
     /// Uniform scale of the capsule taskbar (height, icons, text and gaps); 1.0 keeps the original 38 DIP size.
     pub capsule_scale: f64,
+    /// Capsule plate background: false = solid fill, true = frosted glass showing the blurred backdrop.
+    pub capsule_glass: bool,
+    /// `#RRGGBB` colour of the capsule plates (solid fill colour, or tint over glass).
+    pub capsule_color: String,
+    /// Solid background opacity (0.3–1.0).
+    pub capsule_opacity: f64,
+    /// Glass tint strength / colour depth (0.0–1.0) overlaid on the frosted glass.
+    pub capsule_tint_strength: f64,
     pub hide_taskbar: bool,
     pub menu_bar: bool,
     pub genie: bool,
@@ -125,6 +133,7 @@ pub struct Config {
 /// Allowed ranges (min, max) of the numeric settings.
 pub const ICON_SIZE: (f64, f64) = (16.0, 128.0);
 pub const CAPSULE_SCALE: (f64, f64) = (0.75, 1.5);
+pub const CAPSULE_OPACITY: (f64, f64) = (0.3, 1.0);
 pub const MAGNIFY: (f64, f64) = (1.0, 3.0);
 pub const GENIE_MS: (f64, f64) = (150.0, 1500.0);
 pub const HIDE_DELAY_MS: (f64, f64) = (0.0, 2000.0);
@@ -328,6 +337,10 @@ impl Default for Config {
             dock_position: "bottom".into(),
             dock_style: "capsule".into(),
             capsule_scale: 1.0,
+            capsule_glass: false,
+            capsule_color: "#090A0C".into(),
+            capsule_opacity: 0.91,
+            capsule_tint_strength: 0.2,
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
@@ -632,6 +645,24 @@ impl Config {
                 c.capsule_scale = x.clamp(CAPSULE_SCALE.0, CAPSULE_SCALE.1);
             }
         }
+        if let Some(b) = v.remove("CapsuleGlass").and_then(|x| x.as_bool()) {
+            c.capsule_glass = b;
+        }
+        if let Some(s) = v.remove("CapsuleColor").and_then(|x| x.as_str().map(String::from)) {
+            if tint_rgb(&s).is_some() {
+                c.capsule_color = s;
+            }
+        }
+        if let Some(x) = v.remove("CapsuleOpacity").and_then(|x| x.as_f64()) {
+            if x.is_finite() {
+                c.capsule_opacity = x.clamp(CAPSULE_OPACITY.0, CAPSULE_OPACITY.1);
+            }
+        }
+        if let Some(x) = v.remove("CapsuleTintStrength").and_then(|x| x.as_f64()) {
+            if x.is_finite() {
+                c.capsule_tint_strength = x.clamp(0.0, 1.0);
+            }
+        }
         c.extra = v;
         // docks set up before the Apps item existed get it once, after Finder (File Explorer) as on macOS;
         // removed later, it stays removed. Pure parse: Config::load persists the marker when needed.
@@ -741,6 +772,10 @@ impl Config {
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("DockStyle".into(), json!(self.dock_style));
         m.insert("CapsuleScale".into(), json!(self.capsule_scale));
+        m.insert("CapsuleGlass".into(), json!(self.capsule_glass));
+        m.insert("CapsuleColor".into(), json!(self.capsule_color));
+        m.insert("CapsuleOpacity".into(), json!(self.capsule_opacity));
+        m.insert("CapsuleTintStrength".into(), json!(self.capsule_tint_strength));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
         Value::Object(m)
     }
@@ -1143,6 +1178,28 @@ mod tests {
     }
 
     #[test]
+    fn capsule_plate_style_defaults_clamps_and_round_trips() {
+        let d = Config::default();
+        assert!(!d.capsule_glass);
+        assert_eq!(d.capsule_color, "#090A0C");
+        assert!((d.capsule_opacity - 0.91).abs() < 1e-9);
+        let c = Config::from_value(Some(json!({
+            "CapsuleGlass": true, "CapsuleColor": "#12AB34", "CapsuleOpacity": 4.0,
+            "CapsuleTintStrength": -2.0, "FutureKey": "keep", "AppsInDock": true,
+        }))).unwrap();
+        assert!(c.capsule_glass);
+        assert_eq!(c.capsule_color, "#12AB34");
+        assert_eq!(c.capsule_opacity, CAPSULE_OPACITY.1);
+        assert_eq!(c.capsule_tint_strength, 0.0);
+        let saved = c.to_value();
+        assert_eq!(saved["CapsuleGlass"], json!(true));
+        assert_eq!(saved["CapsuleColor"], json!("#12AB34"));
+        assert_eq!(saved["FutureKey"], json!("keep"));
+        let bad = Config::from_value(Some(json!({ "CapsuleColor": "not-a-color", "AppsInDock": true }))).unwrap();
+        assert_eq!(bad.capsule_color, "#090A0C");
+    }
+
+    #[test]
     fn capsule_scale_defaults_clamps_and_round_trips() {
         assert_eq!(Config::default().capsule_scale, 1.0);
         let legacy = Config::from_value(Some(json!({ "AppsInDock": true }))).unwrap();
@@ -1195,8 +1252,9 @@ mod tests {
             Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct,
             Key::AiUsage, Key::ClaudeOAuth, Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed,
             Key::HideDelay, Key::HideSpeed, Key::ReduceMotion, Key::Language, Key::InterfaceFont, Key::LaunchpadStyle,
-            Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened, Key::DockTint,
+            Key::Seasonal, Key::Snow, Key::LaunchBounce, Key::BounceUntilOpened, Key::DockTint,
             Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
+            Key::CapsuleGlass, Key::CapsuleColor, Key::CapsuleOpacity, Key::CapsuleTintStrength,
             Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen,
         ];
         for &k in KEYS {

@@ -136,6 +136,66 @@ thread_local! {
     static SHELLHOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy)]
+struct GlassPaint {
+    pt: f64,
+    phgt: f64,
+    rgb: (u8, u8, u8),
+    tint_a: f32,
+    win_x: f64,
+    win_y: f64,
+    sox: f64,
+    soy: f64,
+    dpi: f64,
+}
+
+/// Source-over blend of an sRGB `rgb` tint with `alpha` (0..1) onto premultiplied BGRA pixels.
+fn composite_tint(data: &mut [u8], rgb: (u8, u8, u8), alpha: f32) {
+    let pa = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if pa == 0 {
+        return;
+    }
+    let inv = 255 - pa;
+    for px in data.chunks_exact_mut(4) {
+        px[0] = (px[0] as u32 * inv / 255 + rgb.2 as u32 * pa / 255).min(255) as u8;
+        px[1] = (px[1] as u32 * inv / 255 + rgb.1 as u32 * pa / 255).min(255) as u8;
+        px[2] = (px[2] as u32 * inv / 255 + rgb.0 as u32 * pa / 255).min(255) as u8;
+    }
+}
+
+type BehindCache = (windows::Win32::Foundation::RECT, u64, usize, Pixmap, (i32, i32));
+
+/// Paint frosted glass and tint into each capsule plate rectangle, leaving gaps transparent.
+fn paint_glass_pills(pm: &mut tiny_skia::PixmapMut, rects: &[(f64, f64)], behind: Option<&BehindCache>, style: GlassPaint, scale: f64) {
+    let d = style.dpi as f32;
+    for &(left, width) in rects {
+        if width <= 1.0 {
+            continue;
+        }
+        let gx = ((left + style.sox) as f32) * d;
+        let gy = ((style.pt + style.soy) as f32) * d;
+        if let Some(c) = behind {
+            if let Some((mut glass, ox, oy)) = gfx::liquid_glass(
+                &c.3, gx, gy, (width as f32) * d, (style.phgt as f32) * d, (style.phgt as f32) * d / 2.0,
+                (12.0 * style.dpi * scale) as f32,
+                (style.win_x as f32 * d, style.win_y as f32 * d), (c.0.left as f32, c.0.top as f32),
+            ) {
+                composite_tint(glass.data_mut(), style.rgb, style.tint_a);
+                gfx::blit_over(pm, &glass, ox, oy);
+                continue;
+            }
+        }
+        // Fallback before the first backdrop arrives (or if capture is unsupported): tinted frosted look.
+        let base_a = (style.tint_a * 255.0).clamp(0.68 * 255.0, 255.0) as u8;
+        if let Some(pill) = gfx::rrect(left as f32, style.pt as f32, width as f32, style.phgt as f32, (style.phgt as f32) / 2.0) {
+            let mut paint = Paint { anti_alias: true, ..Default::default() };
+            paint.set_color(Color::from_rgba8(style.rgb.2, style.rgb.1, style.rgb.0, base_a));
+            let tf = Transform::from_scale(d, d).pre_translate(style.sox as f32, style.soy as f32);
+            pm.fill_path(&pill, &paint, FillRule::Winding, tf, None);
+        }
+    }
+}
+
 fn fresh_used(layer: &Option<([u32; 6], Pixmap, i32, i32)>, key: &[u32; 6]) -> bool {
     layer.as_ref().is_some_and(|l| &l.0 == key)
 }
@@ -1279,6 +1339,24 @@ impl Dock {
             self.wake();
         }
         if (&old.dock_tint, &old.dock_tint_color, old.dock_tint_strength) != (&self.cfg.dock_tint, &self.cfg.dock_tint_color, self.cfg.dock_tint_strength) {
+            self.drawn.clear();
+            self.wake();
+        }
+        if old.capsule_glass != self.cfg.capsule_glass {
+            self.behind = None;
+            self.wall_strip = None;
+            if !self.cfg.capsule_glass {
+                if let Some(b) = self.backdrop.as_mut() {
+                    b.clear();
+                }
+            }
+            self.backdrop_gen += 1;
+        }
+        if old.capsule_glass != self.cfg.capsule_glass
+            || old.capsule_color != self.cfg.capsule_color
+            || old.capsule_opacity != self.cfg.capsule_opacity
+            || old.capsule_tint_strength != self.cfg.capsule_tint_strength
+        {
             self.drawn.clear();
             self.wake();
         }
@@ -2703,12 +2781,12 @@ impl Dock {
 
     /// Take in what changed behind the plate; repaint only when the strip under it really changed.
     fn backdrop_tick(&mut self) {
-        if self.capsule() {
+        if !self.cfg.capsule_glass {
             return;
         }
         let (frames, layout) = std::mem::take(&mut self.bd_due);
         self.bd_last = self.clock.elapsed().as_secs_f64();
-        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
+        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.capsule_glass) else { return };
         if frames {
             b.handled(false);
         }
@@ -3360,6 +3438,9 @@ impl Dock {
         k.push(hash(Some(ime.layout.as_str())));
         k.push(hash(ime.icon.as_ref().map(|i| i.file.as_str())));
         k.push(ime.icon.as_ref().map_or(u64::MAX, |i| i.index as u32 as u64));
+        k.push(self.cfg.capsule_glass as u64 | (hash(Some(self.cfg.capsule_color.as_str())) << 1));
+        k.push(f(self.cfg.capsule_opacity));
+        k.push(f(self.cfg.capsule_tint_strength));
         k.push(self.backdrop_gen); // last: a frame differing only here redraws just the glass
         k
     }
@@ -3456,14 +3537,50 @@ impl Dock {
             self.label_at = (lx, iy - lh - 10.0 * sc, lw, lh);
         }
 
+        let (_, ply, _, plh) = self.plate_box();
+        let app_plates = self.app_plates;
+        let tint_rgb = crate::config::tint_rgb(&self.cfg.capsule_color).unwrap_or((9, 10, 12));
+        let glass_mode = self.cfg.capsule_glass;
+        let tint_strength = self.cfg.capsule_tint_strength.clamp(0.0, 1.0);
+        let glass_tint_a: f32 = (tint_strength * 0.85) as f32;
+        let status_left = self.status_left;
+        let status_w = self.status_w;
+
+        // In glass mode make sure the live blurred backdrop strip is ready and pick text colour from the
+        // resulting blended luminance; in solid mode from the chosen colour and opacity.
+        let mut light_fg = {
+            let alpha = self.cfg.capsule_opacity.clamp(0.3, 1.0) as f32;
+            let back = self.glass.as_ref().map(capsule::pixmap_lum).unwrap_or(0.2);
+            capsule::light_fg_for_lum(back * (1.0 - alpha) + capsule::rel_luminance(tint_rgb) * alpha)
+        };
+        if glass_mode {
+            let mut left_min = self.plate_left;
+            let mut right_max = status_left + status_w;
+            for &(left, width) in app_plates.iter().filter(|(_, w)| *w > 1.0) {
+                left_min = left_min.min(left);
+                right_max = right_max.max(left + width);
+            }
+            self.compose_capsule_backdrop((left_min, right_max), ply, plh, win_x, win_y, dpi);
+            let back = self.behind.as_ref().map(|b| capsule::pixmap_lum(&b.3)).unwrap_or(0.3);
+            light_fg = capsule::light_fg_for_lum(back * (1.0 - glass_tint_a) + capsule::rel_luminance(tint_rgb) * glass_tint_a);
+        }
+
         let mut key = self.frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
-        key.pop(); // capsule painting does not depend on the live backdrop; its generation is the last key entry
+        if !glass_mode {
+            key.pop(); // solid capsules do not depend on the live backdrop; its generation is the last key entry
+        }
         if !self.drawn.is_empty() && key == self.drawn {
             return;
         }
         self.drawn = key;
-        let (_, ply, _, plh) = self.plate_box();
-        let app_plates = self.app_plates;
+        let theme = capsule::CapsuleTheme {
+            glass: glass_mode,
+            bg: tint_rgb,
+            alpha: self.cfg.capsule_opacity.clamp(0.3, 1.0) as f32,
+            fg: if light_fg { (255, 255, 255) } else { (20, 22, 26) },
+            light_fg,
+            scale: self.cfg.capsule_scale,
+        };
         let (status_left, status_w) = (self.status_left, self.status_w);
         let (resource_left, resource_w) = (self.resource_left, self.resource_w);
         let stats = self.stats.clone();
@@ -3478,16 +3595,30 @@ impl Dock {
         pm.fill(Color::TRANSPARENT);
         let base = Transform::from_scale(dpi as f32, dpi as f32).pre_translate(sox as f32, soy as f32);
         let (pt, phgt) = (ply as f32, plh as f32);
+        let mut paint_rects: Vec<(f64, f64)> = app_plates.iter().filter(|(_, w)| *w > 1.0).copied().collect();
+        if resource_w > 1.0 {
+            paint_rects.push((resource_left, resource_w));
+        }
+        if status_w > 1.0 {
+            paint_rects.push((status_left, status_w));
+        }
+        if glass_mode {
+            let style = GlassPaint {
+                pt: ply, phgt: plh, rgb: tint_rgb, tint_a: glass_tint_a,
+                win_x, win_y, sox, soy, dpi,
+            };
+            paint_glass_pills(&mut pm, &paint_rects, self.behind.as_ref(), style, self.cfg.capsule_scale);
+        }
         for &(left, width) in &app_plates {
             if width > 1.0 {
-                capsule::draw_capsule(&mut pm, base, left as f32, pt, width as f32, phgt);
+                capsule::draw_capsule(&mut pm, base, left as f32, pt, width as f32, phgt, theme);
             }
         }
         let resource_pos = self.resource_item_boxes.clone();
         let status_pos: Vec<(f64, f64)> = self.status_item_boxes.iter().map(|(_, x, w)| (*x, *w)).collect();
         if resource_w > 1.0 {
             let rect = capsule::CapsuleRect { x: resource_left as f32, y: pt, w: resource_w as f32, h: phgt };
-            capsule::draw_resource_capsule(&mut pm, base, rect, &stats, dpi, &resource_pos, scale);
+            capsule::draw_resource_capsule(&mut pm, base, rect, &stats, dpi, &resource_pos, theme);
         }
         if status_w > 1.0 {
             let paint = capsule::StatusCapsulePaint {
@@ -3496,7 +3627,7 @@ impl Dock {
                 opts: &status_opts,
                 net,
                 dpi,
-                scale,
+                theme,
                 hover: status_hover,
                 pos: &status_pos,
             };
@@ -3515,7 +3646,7 @@ impl Dock {
                 let mut paint = Paint::default();
                 paint.anti_alias = true;
                 let alpha = if pressed_key.is_some() { 0x3A } else { 0x24 };
-                paint.set_color(Color::from_rgba8(255, 255, 255, (alpha as f64 * opacity) as u8));
+                paint.set_color(theme.fg_color((alpha as f64 * opacity) as u8));
                 pm.fill_path(&bg, &paint, FillRule::Winding, base, None);
             }
         }
@@ -3548,8 +3679,10 @@ impl Dock {
                 paint.anti_alias = true;
                 let (b, g, r, alpha) = if active {
                     (0xFF, 0xC2, 0x4C, 255.0) // Windows accent blue #4CC2FF
-                } else {
+                } else if light_fg {
                     (0xC8, 0xC8, 0xC8, 200.0)
+                } else {
+                    (theme.fg.2, theme.fg.1, theme.fg.0, 190.0)
                 };
                 paint.set_color(Color::from_rgba8(b, g, r, (alpha * a * opacity).clamp(0.0, 255.0) as u8));
                 pm.fill_path(&mark, &paint, FillRule::Winding, base, None);
@@ -3599,6 +3732,54 @@ impl Dock {
         let at = ((win_x * dpi).round() as i32, (win_y * dpi).round() as i32);
         surface.present(self.hwnd, at.0, at.1);
     }
+
+    /// Keep the softened backdrop strip under all capsule plates up to date (cached in `self.behind` like classic glass).
+    fn compose_capsule_backdrop(&mut self, (left_dip, right_dip): (f64, f64), ply: f64, plh: f64, win_x: f64, win_y: f64, dpi: f64) {
+        let region = windows::Win32::Foundation::RECT {
+            left: ((win_x + left_dip - 24.0) * dpi).floor() as i32,
+            top: ((win_y + ply - 4.0) * dpi).floor() as i32,
+            right: ((win_x + right_dip + 24.0) * dpi).ceil() as i32,
+            bottom: ((win_y + ply + plh + 4.0) * dpi).ceil() as i32,
+        };
+        let rw = (region.right - region.left).max(1);
+        let rh = (region.bottom - region.top).max(1);
+        let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
+        let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id);
+        if cached {
+            return;
+        }
+        let mut strip = None;
+        if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
+            if let (Some(g), Some(mut p)) = (self.glass.as_ref(), Pixmap::new(rw as u32, rh as u32)) {
+                let (sx, sy) = ((self.screen_w * dpi) as f32 / g.width() as f32, (self.screen_h * dpi) as f32 / g.height() as f32);
+                p.draw_pixmap(
+                    0, 0, g.as_ref(), &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() },
+                    Transform::from_scale(sx, sy).post_translate((self.display.rect.left - region.left) as f32, (self.display.rect.top - region.top) as f32), None,
+                );
+                strip = Some(p);
+            }
+        }
+        if let Some(p) = strip {
+            self.wall_strip = Some((region, glass_id, p));
+        }
+        let Some(wall) = self.wall_strip.as_ref() else { return };
+        let Some(mut comp) = gfx::take_rect(wall.2.data(), wall.2.width(), wall.2.height(), 0, 0, rw, rh) else { return };
+        if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.capsule_glass) {
+            if self.hidden {
+                b.clear();
+            } else {
+                if b.region() != region {
+                    b.update(region);
+                }
+                b.watch(region.left, region.right);
+                b.draw(region, &mut comp);
+            }
+        }
+        gfx::blur(&mut comp, 18.0 * dpi as f32 / 1.5);
+        self.behind = Some((region, self.backdrop_gen, glass_id, comp, (0, rw)));
+    }
+
+
 
     fn render(&mut self, plate_top: f64, plate_bottom: f64) {
         if self.capsule() {
@@ -4156,7 +4337,7 @@ impl Dock {
                 }
             }
             DockEv::Backdrop(layout) => {
-                if self.capsule() {
+                if !self.cfg.capsule_glass {
                     return None;
                 }
                 if layout {
@@ -4400,7 +4581,7 @@ mod capsule_geom_anim_tests {
 
 #[cfg(test)]
 mod glass_key_tests {
-    use super::glass_key_px;
+    use super::{composite_tint, glass_key_px};
 
     #[test]
     fn a_left_slide_does_not_share_one_glass_key() {
@@ -4408,6 +4589,19 @@ mod glass_key_tests {
         assert_eq!((-12.0f32 * 16.0).round() as u32, 0);
         assert_ne!(glass_key_px(0.0), glass_key_px(-0.5));
         assert_ne!(glass_key_px(-0.5), glass_key_px(-12.0));
+    }
+
+    #[test]
+    fn glass_tint_composites_into_bgra_pixels() {
+        // Opaque black BGRA pixel blended with pure red (255, 0, 0) at alpha 0.5 -> byte 2 (R) becomes ~128.
+        let mut px = [0u8, 0, 0, 255, 255, 255, 255, 255];
+        composite_tint(&mut px[..4], (255, 0, 0), 0.5);
+        assert_eq!(px[0], 0, "blue channel untouched by red tint");
+        assert_eq!(px[2], 128);
+        assert_eq!(px[3], 255);
+        // alpha 0 leaves pixels untouched
+        composite_tint(&mut px[4..], (10, 20, 30), 0.0);
+        assert_eq!(&px[4..], &[255, 255, 255, 255]);
     }
 }
 

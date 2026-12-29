@@ -20,6 +20,10 @@ use crate::{push, Ev};
 pub enum Key {
     IconSize,
     CapsuleScale,
+    CapsuleGlass,
+    CapsuleColor,
+    CapsuleOpacity,
+    CapsuleTintStrength,
     Magnify,
     AutoHide,
     Recents,
@@ -48,7 +52,6 @@ pub enum Key {
     HideDelay,
     HideSpeed,
     ReduceMotion,
-    LiveGlass,
     LaunchBounce,
     BounceUntilOpened,
     /// index into config::TINTS
@@ -103,8 +106,26 @@ const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 5] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
-const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
+const CHOICES: [Key; 6] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::CapsuleColor];
+/// Preset colour swatches for capsule plates (plus the Custom… picker at index TINT_CUSTOM).
+const CAPSULE_SWATCHES: [&str; 5] = ["#090A0C", "#2B2D31", "#142B45", "#2A1F3D", "#F5F3EE"];
+
+struct StylePreset {
+    name: &'static str,
+    glass: bool,
+    color: &'static str,
+    /// Solid opacity when `glass` is false, glass tint strength when true.
+    value: f64,
+}
+const STYLE_PRESETS: [StylePreset; 7] = [
+    StylePreset { name: "Classic Black", glass: false, color: "#090A0C", value: 0.91 },
+    StylePreset { name: "Graphite", glass: false, color: "#2B2D31", value: 0.95 },
+    StylePreset { name: "Deep Blue", glass: false, color: "#142B45", value: 0.90 },
+    StylePreset { name: "Night Purple", glass: false, color: "#2A1F3D", value: 0.90 },
+    StylePreset { name: "Clear Glass", glass: true, color: "#FFFFFF", value: 0.10 },
+    StylePreset { name: "Cream Frost", glass: true, color: "#F7F5F0", value: 0.65 },
+    StylePreset { name: "Mist Glass", glass: true, color: "#E8ECF2", value: 0.32 },
+];
 /// Tint colour option that opens the Windows colour picker (any colour)
 const TINT_CUSTOM: usize = 5;
 /// A picked colour travels as a value: CUSTOM_RGB + 0xRRGGBB
@@ -238,8 +259,31 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::MenuBarSolid => Some(&mut c.menu_bar_solid),
         Key::Genie => Some(&mut c.genie),
         Key::ReduceMotion => Some(&mut c.reduce_motion),
-        Key::LiveGlass => Some(&mut c.live_glass),
-        Key::LaunchBounce => Some(&mut c.launch_bounce),
+        Key::CapsuleGlass => Some(&mut c.capsule_glass),
+        Key::CapsuleOpacity => {
+            let s = ((v * 20.0).round() / 20.0).clamp(config::CAPSULE_OPACITY.0, config::CAPSULE_OPACITY.1);
+            let changed = (c.capsule_opacity - s).abs() > 1e-9;
+            c.capsule_opacity = s;
+            return changed;
+        }
+        Key::CapsuleTintStrength => {
+            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
+            let changed = (c.capsule_tint_strength - s).abs() > 1e-9;
+            c.capsule_tint_strength = s;
+            return changed;
+        }
+        Key::CapsuleColor => {
+            let s = if v > CUSTOM_RGB {
+                format!("#{:06X}", (v - CUSTOM_RGB).round() as u32 & 0xFF_FFFF)
+            } else if (v.round() as usize) < CAPSULE_SWATCHES.len() {
+                CAPSULE_SWATCHES[v.round() as usize].to_string()
+            } else {
+                return false; // Custom… opens the colour picker
+            };
+            let changed = !c.capsule_color.eq_ignore_ascii_case(&s);
+            c.capsule_color = s;
+            return changed;
+        }        Key::LaunchBounce => Some(&mut c.launch_bounce),
         Key::BounceUntilOpened => Some(&mut c.attention_repeat),
         // Stored in HKCU Run, handled in Settings::set; never written into config.json.
         Key::OpenAtLogin => None,
@@ -295,9 +339,9 @@ enum Row {
     /// grey explanation under the rows above
     Note(&'static str),
     /// colour dots for a choice, the last one opening the colour picker
-    /// Legacy dock-tint colour swatches; hidden in capsule, draw code removed with classic cleanup.
-    #[allow(dead_code)]
     Swatches(Key, &'static str),
+    /// grid of capsule background preset cards
+    Presets,
 }
 
 const ID_RESTART: u32 = 100;
@@ -312,6 +356,7 @@ const ID_CHOICE: u32 = 200; // 200 + option index
 const ID_LANGUAGE: u32 = 113;
 const ID_FONT: u32 = 114;
 const ID_DOCK_POS: u32 = 115;
+const ID_PRESET: u32 = 160; // 160 + preset index (7 cards)
 
 const W: f32 = 700.0;
 const COL_GAP: f32 = 22.0;
@@ -324,9 +369,10 @@ const INSET: f32 = 12.0;
 const TITLE_H: f32 = 22.0;
 
 /// The sidebar's pages: title, icon (Segoe Fluent glyph) and its tile colour.
-const PANES: [(&str, char, (u8, u8, u8)); 6] = [
+const PANES: [(&str, char, (u8, u8, u8)); 7] = [
     ("Dock", '\u{E75B}', (10, 132, 255)),
-    ("Appearance", '\u{E790}', (191, 90, 242)),
+    ("Style", '\u{E790}', (168, 85, 247)),
+    ("Appearance", '\u{E765}', (191, 90, 242)),
     ("Taskbar", '\u{E700}', (90, 96, 110)),
     ("Desktop", '\u{E7F4}', (48, 176, 199)),
     ("Animation", '\u{E945}', (255, 149, 0)),
@@ -337,6 +383,7 @@ const SIDE_W: f32 = 168.0;
 /// every page gets the same height, so the window doesn't jump when switching: the tallest, the Dock page with
 /// "Windows on hover" showing, fits
 const PANE_H: f32 = 648.0;
+const PRESETS_H: f32 = 128.0;
 
 /// A page's groups: (title, rows); rows that do nothing in the current setup are left out.
 fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
@@ -364,14 +411,25 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("", dock));
         }
         1 => {
-            let glass = vec![Row::Switch(Key::LiveGlass, "Show windows through the glass")];
-            v.push(("Glass", glass));
+            v.push(("Presets", vec![Row::Presets]));
+            let mut bg = vec![
+                Row::Switch(Key::CapsuleGlass, "Glass background"),
+                Row::Swatches(Key::CapsuleColor, "Colour"),
+            ];
+            if c.capsule_glass {
+                bg.push(Row::Slider(Key::CapsuleTintStrength, "Colour strength", 0.0, 1.0));
+            } else {
+                bg.push(Row::Slider(Key::CapsuleOpacity, "Background opacity", config::CAPSULE_OPACITY.0, config::CAPSULE_OPACITY.1));
+            }
+            v.push(("", bg));
+        }
+        2 => {
             v.push(("", vec![Row::Dropdown(Key::InterfaceFont), Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES)]));
             let mut xmas = vec![Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES)];
             if c.seasonal != "off" { xmas.push(Row::Switch(Key::Snow, "Snow in the menu bar")); }
             v.push(("Christmas", xmas));
         }
-        2 => {
+        3 => {
             // Capsule has no top menu bar, but these switches drive the status capsule's items.
             let mut bar = vec![
                 Row::Switch(Key::BatteryPct, "Battery percentage"),
@@ -382,7 +440,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("", bar));
             v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
         }
-        3 => {
+        4 => {
             v.push(("", vec![Row::Switch(Key::Widgets, "Desktop widgets")]));
             let mut tab = vec![Row::Switch(Key::Switcher, "Mac-style Alt+Tab")];
             if c.app_switcher {
@@ -393,7 +451,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("", tab));
             v.push(("", vec![Row::Switch(Key::WinSpotlight, "Windows key opens Spotlight"), Row::Switch(Key::SpotlightHotkey, "Alt+Space opens Spotlight"), Row::Switch(Key::SecondaryDocks, "Bottom dock on every monitor")]));
         }
-        4 => {
+        5 => {
             let mut a = vec![Row::Switch(Key::Genie, "Genie effect when minimizing")];
             if c.genie { a.push(Row::Slider(Key::GenieMs, "Minimize duration", config::GENIE_MS.0, 1200.0)); }
             v.push(("", a));
@@ -483,20 +541,27 @@ impl Settings {
             }
             Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
-            Key::DockTintStrength => format!("{:.0}%", v * 100.0),
+            Key::DockTintStrength | Key::CapsuleOpacity | Key::CapsuleTintStrength => format!("{:.0}%", v * 100.0),
             _ => String::new(),
         }
     }
 
-    /// A slider's min and max as drawn; None for switches and choices.
+    /// A slider's min and max as drawn; None for switches and choices. Checks both solid and glass
+    /// states because only one of the background sliders is visible at a time.
     fn range(k: Key) -> Option<(f64, f64)> {
-        let mut every = Config::default();
-        (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
-        (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
-            Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
-            _ => None,
-        })
+        for glass in [false, true] {
+            let mut every = Config::default();
+            every.capsule_glass = glass;
+            (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
+            (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
+            if let Some(r) = (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
+                Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
+                _ => None,
+            }) {
+                return Some(r);
+            }
+        }
+        None
     }
 
     fn key_of(id: u32) -> Option<Key> {
@@ -547,6 +612,7 @@ impl Settings {
                 Row::Switch(..) => SWITCH_H,
                 Row::Slider(..) => SLIDER_H,
                 Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
+                Row::Presets => PRESETS_H,
                 Row::Note(s) => note_h(ui, t(s), w),
             })
             .sum();
@@ -637,31 +703,74 @@ impl Settings {
                     ui.text_mid(x + INSET, cy, t(label), 13.0, 400, white(0xEB), 0.0);
                     let row = CHOICES.iter().position(|&key| key == k).unwrap() as u32;
                     let cur = self.value(k).round() as usize;
-                    let custom = config::tint_rgb(&self.cfg.dock_tint_color).filter(|_| cur == TINT_CUSTOM);
+                    let hexes: Vec<(u8, u8, u8)> = if k == Key::CapsuleColor {
+                        CAPSULE_SWATCHES.iter().filter_map(|h| config::tint_rgb(h)).collect()
+                    } else {
+                        config::TINT_COLORS.iter().map(|(_, c)| *c).collect()
+                    };
+                    let cur_str = if k == Key::CapsuleColor { &self.cfg.capsule_color } else { &self.cfg.dock_tint_color };
+                    let custom = config::tint_rgb(cur_str).filter(|_| cur == TINT_CUSTOM);
                     const R: f32 = 9.0;
                     const STEP: f32 = 28.0;
-                    let n = TINT_COLOR_NAMES.len();
+                    let n = hexes.len() + 1;
                     let x0 = x + w - INSET - R - (n - 1) as f32 * STEP;
                     for j in 0..n {
                         let cx = x0 + j as f32 * STEP;
                         let hov = ui.hit(ID_CHOICE + 10 * row + j as u32, cx - R - 3.0, cy - R - 3.0, 2.0 * R + 6.0, 2.0 * R + 6.0);
                         if hov || j == cur { ui.circle(cx, cy, R + 3.0, white(if j == cur { 0xD0 } else { 0x40 })); }
-                        if j < config::TINT_COLORS.len() {
-                            let (r, g, b) = config::TINT_COLORS[j].1;
+                        if let Some(&(r, g, b)) = hexes.get(j) {
                             ui.circle(cx, cy, R, (r, g, b, 255));
                         } else if let Some((r, g, b)) = custom {
                             ui.circle(cx, cy, R, (r, g, b, 255));
                         } else {
                             // the picker: a ring of the named colours around a plus
-                            for (q, (_, (r, g, b))) in config::TINT_COLORS.iter().enumerate() {
-                                let a = q as f32 / config::TINT_COLORS.len() as f32 * std::f32::consts::TAU;
-                                ui.circle(cx + 4.5 * a.cos(), cy + 4.5 * a.sin(), 4.6, (*r, *g, *b, 255));
+                            for (q, &(r, g, b)) in hexes.iter().enumerate() {
+                                let a = q as f32 / hexes.len().max(1) as f32 * std::f32::consts::TAU;
+                                ui.circle(cx + 4.5 * a.cos(), cy + 4.5 * a.sin(), 4.6, (r, g, b, 255));
                             }
                             ui.glyph(cx, cy, '\u{E710}', 8.0, white(0xFF));
                         }
                         if j == cur { ui.circle(cx, cy, 3.0, white(0xFF)); }
                     }
                     ry += CHOICE_H;
+                }
+                Row::Presets => {
+                    const COLS: usize = 4;
+                    const PAD: f32 = 10.0;
+                    const GAP: f32 = 8.0;
+                    const CARD_H: f32 = 54.0;
+                    let card_w = (w - 2.0 * PAD - (COLS - 1) as f32 * GAP) / COLS as f32;
+                    let cur_rgb = config::tint_rgb(&self.cfg.capsule_color);
+                    for (j, p) in STYLE_PRESETS.iter().enumerate() {
+                        let col = j % COLS;
+                        let row = j / COLS;
+                        let cx = x + PAD + col as f32 * (card_w + GAP);
+                        let cy = ry + 6.0 + row as f32 * (CARD_H + GAP);
+                        let active = p.glass == self.cfg.capsule_glass
+                            && config::tint_rgb(p.color) == cur_rgb
+                            && if p.glass { (self.cfg.capsule_tint_strength - p.value).abs() < 0.03 } else { (self.cfg.capsule_opacity - p.value).abs() < 0.03 };
+                        let hov = ui.hit(ID_PRESET + j as u32, cx, cy, card_w, CARD_H);
+                        if active {
+                            ui.fill(cx, cy, card_w, CARD_H, 7.0, (ACCENT.0, ACCENT.1, ACCENT.2, 255));
+                            ui.fill(cx + 1.5, cy + 1.5, card_w - 3.0, CARD_H - 3.0, 6.0, (42, 43, 48, 255));
+                        } else {
+                            ui.fill(cx, cy, card_w, CARD_H, 7.0, white(if hov { 0x1C } else { 0x10 }));
+                        }
+                        // Miniature backdrop with a couple of coloured patches behind the translucent pill preview.
+                        let px = cx + 9.0;
+                        let pw = card_w - 18.0;
+                        ui.fill(px, cy + 6.0, pw, 20.0, 10.0, (58, 66, 82, 255));
+                        if p.glass {
+                            ui.circle(px + pw * 0.28, cy + 15.0, 6.5, (90, 150, 220, 255));
+                            ui.circle(px + pw * 0.72, cy + 15.0, 6.5, (210, 120, 150, 255));
+                        }
+                        if let Some((r, g, b)) = config::tint_rgb(p.color) {
+                            let a = if p.glass { (p.value * 0.85 * 255.0) as u8 } else { (p.value * 255.0) as u8 };
+                            ui.fill(px, cy + 6.0, pw, 20.0, 10.0, (r, g, b, a));
+                        }
+                        ui.text_mid(cx + 4.0, cy + 42.0, t(p.name), 10.5, if active { 600 } else { 400 }, white(if active { 0xFF } else { 0xC8 }), card_w - 8.0);
+                    }
+                    ry += PRESETS_H;
                 }
                 Row::Note(s) => {
                     let s = t(s);
@@ -729,7 +838,10 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::MenuBarSolid => b(c.menu_bar_solid),
         Key::Genie => b(c.genie),
         Key::ReduceMotion => b(c.reduce_motion),
-        Key::LiveGlass => b(c.live_glass),
+        Key::CapsuleGlass => b(c.capsule_glass),
+        Key::CapsuleOpacity => c.capsule_opacity,
+        Key::CapsuleTintStrength => c.capsule_tint_strength,
+        Key::CapsuleColor => CAPSULE_SWATCHES.iter().position(|h| h.eq_ignore_ascii_case(&c.capsule_color)).map_or(TINT_CUSTOM as f64, |i| i as f64),
         Key::LaunchBounce => b(c.launch_bounce),
         Key::BounceUntilOpened => b(c.attention_repeat),
         // Always default-equal in value_of so "Reset to Defaults" leaves the user's startup choice alone.
@@ -742,11 +854,12 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 50] = [
-    Key::IconSize, Key::CapsuleScale, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
+const ALL: [Key; 53] = [
+    Key::IconSize, Key::CapsuleScale, Key::CapsuleGlass, Key::CapsuleColor, Key::CapsuleOpacity, Key::CapsuleTintStrength,
+    Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
-    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
+    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
     Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::OpenAtLogin,
 ];
@@ -888,16 +1001,16 @@ impl Content for Settings {
             y = self.group(ui, x, y, pw, title, &rows) + 16.0;
         }
         let bw = (pw - 10.0) / 2.0;
-        match self.pane {
-            3 => {
+        match PANES[self.pane].0 {
+            "Desktop" => {
                 button(ui, ID_WIDGETS, x, y, pw, t("Edit Widgets…"), false);
                 y += 40.0;
             }
-            4 => {
+            "Animation" => {
                 button(ui, ID_RESET, x, y, bw, t("Reset Animations"), false);
                 y += 40.0;
             }
-            5 => {
+            "General" => {
                 y += ui.text_wrap(x + 4.0, y, t("Changes apply right away and are saved to config.json."), 11.5, 400, white(0x80), pw - 8.0) + 10.0;
                 button(ui, ID_RESTART, x, y, bw, t("Restart WinOriel"), due);
                 button(ui, ID_CONFIG, x + bw + 10.0, y, bw, t("Open config.json"), false);
@@ -931,9 +1044,9 @@ impl Content for Settings {
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
-            _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::DockTintColor).unwrap() as u32 + TINT_CUSTOM as u32 => {
-                if let Some(rgb) = pick_colour(owner, config::tint_rgb(&self.cfg.dock_tint_color).unwrap_or((10, 132, 255))) {
-                    self.set(Key::DockTintColor, CUSTOM_RGB + ((rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32) as f64, true);
+            _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::CapsuleColor).unwrap() as u32 + TINT_CUSTOM as u32 => {
+                if let Some(rgb) = pick_colour(owner, config::tint_rgb(&self.cfg.capsule_color).unwrap_or((9, 10, 12))) {
+                    self.set(Key::CapsuleColor, CUSTOM_RGB + ((rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32) as f64, true);
                 }
                 return Cmd::None;
             }
@@ -1001,6 +1114,18 @@ impl Content for Settings {
             ID_RESET => {
                 reset_animations(&mut self.cfg);
                 push(Ev::Settings(Change::ResetAnimations));
+            }
+            _ if (ID_PRESET..ID_PRESET + STYLE_PRESETS.len() as u32).contains(&id) => {
+                let p = &STYLE_PRESETS[(id - ID_PRESET) as usize];
+                if let Some((r, g, b)) = config::tint_rgb(p.color) {
+                    self.set(Key::CapsuleGlass, if p.glass { 1.0 } else { 0.0 }, true);
+                    self.set(Key::CapsuleColor, CUSTOM_RGB + ((r as u32) << 16 | (g as u32) << 8 | b as u32) as f64, true);
+                    if p.glass {
+                        self.set(Key::CapsuleTintStrength, p.value, true);
+                    } else {
+                        self.set(Key::CapsuleOpacity, p.value, true);
+                    }
+                }
             }
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
                 let offset = id - ID_CHOICE;
@@ -1132,8 +1257,50 @@ mod tests {
     }
 
     #[test]
+    fn capsule_style_page_modes_swatches_and_presets() {
+        assert_eq!(PANES[1].0, "Style");
+        let solid = pane_groups(1, &Config::default());
+        assert!(solid.iter().any(|(_, rows)| rows.iter().any(|r| matches!(r, Row::Slider(Key::CapsuleOpacity, ..)))));
+        assert!(!solid.iter().any(|(_, rows)| rows.iter().any(|r| matches!(r, Row::Slider(Key::CapsuleTintStrength, ..)))));
+        assert_eq!(Settings::range(Key::CapsuleOpacity), Some(config::CAPSULE_OPACITY));
+        assert_eq!(Settings::range(Key::CapsuleTintStrength), Some((0.0, 1.0)));
+
+        let mut c = Config::default();
+        assert!(apply(&mut c, Key::CapsuleGlass, 1.0));
+        assert!(c.capsule_glass);
+        assert!(apply(&mut c, Key::CapsuleColor, 2.0));
+        assert_eq!(c.capsule_color, CAPSULE_SWATCHES[2]);
+        assert!(apply(&mut c, Key::CapsuleTintStrength, 0.64));
+        assert_eq!(c.capsule_tint_strength, 0.65);
+        assert!(apply(&mut c, Key::CapsuleOpacity, 0.51));
+        assert_eq!(c.capsule_opacity, 0.5);
+        // Custom colour from picker
+        assert!(apply(&mut c, Key::CapsuleColor, CUSTOM_RGB + 0x12AB34 as f64));
+        assert_eq!(c.capsule_color, "#12AB34");
+        assert_eq!(value_of(&c, Key::CapsuleColor), TINT_CUSTOM as f64);
+        // Defaults reset restores solid classic black
+        let defaults = defaults_differing(&c);
+        assert!(defaults.iter().any(|&(k, _)| k == Key::CapsuleColor));
+    }
+
+    #[test]
+    #[ignore]
+    fn style_pane_snapshot() {
+        crate::i18n::set("zh-CN");
+        for (glass, file) in [(false, "settings_style_solid"), (true, "settings_style_glass")] {
+            let mut s = Settings::new(&Config::default());
+            s.pane = 1;
+            s.set(Key::CapsuleGlass, if glass { 1.0 } else { 0.0 }, true);
+            let (w, h, px) = crate::flyout::snapshot(&mut s, 1.5);
+            let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
+            assert!(crate::gfx::save_png(&path, w, h, &px));
+        }
+        crate::i18n::set("en");
+    }
+
+    #[test]
     fn open_at_login_switch_lives_outside_config_and_reset_all() {
-        let g = pane_groups(5, &Config::default());
+        let g = pane_groups(6, &Config::default());
         assert!(g[0].1.iter().any(|r| matches!(r, Row::Switch(Key::OpenAtLogin, "Open WinOriel at Login"))));
         let mut s = Settings::new(&Config::default());
         assert_eq!(value_of(&s.cfg, Key::OpenAtLogin), 0.0);
@@ -1171,7 +1338,7 @@ mod tests {
         crate::i18n::set("zh-CN");
         for (on, file) in [(false, "settings_general_off"), (true, "settings_general_on")] {
             let mut s = Settings::new(&Config::default());
-            s.pane = 5;
+            s.pane = 6;
             s.set(Key::OpenAtLogin, if on { 1.0 } else { 0.0 }, true);
             let (w, h, px) = crate::flyout::snapshot(&mut s, 1.5);
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
