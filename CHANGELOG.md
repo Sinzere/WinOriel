@@ -22,6 +22,13 @@ Each release on GitHub uses its section from this file as its notes.
   `.lnk`/`.exe` onto the app capsule to pin, and drag a pinned icon out of the capsule to unpin. Capsule right-click
   menu now offers **Pin to Taskbar** / **Unpin from Taskbar** using the exact same logic.
 
+### Changed
+
+- The capsule taskbar is now the only dock style: legacy `DockStyle` values (`"classic"`) load as `"capsule"`, and
+  classic-only settings (Dock style, classic size, Downloads stack / wireless battery dock tiles, icon tiles, dock
+  glass tint, top menu bar switch) are removed from Settings. Status capsule switches (battery percentage, tray
+  icons, AI usage) remain available regardless of the legacy `MenuBar` setting.
+
 ### Fixed
 
 - Tray overflow (`^`) no longer shows Explorer / shell system icons such as the speaker (volume), network, battery or

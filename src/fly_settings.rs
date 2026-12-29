@@ -60,8 +60,6 @@ pub enum Key {
     DockGap,
     /// 0 left, 1 bottom, 2 right
     DockPosition,
-    /// 0 capsule, 1 classic
-    DockStyle,
     /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
     Language,
     InterfaceFont,
@@ -99,16 +97,13 @@ pub enum Change {
 
 const STYLES: [&str; 2] = ["apps", "classic"];
 const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
-const DOCK_STYLES: [&str; 2] = ["capsule", "classic"];
-const DOCK_STYLE_NAMES: [&str; 2] = ["Capsule taskbar", "Classic dock"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 6] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview, Key::DockStyle];
-const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
+const CHOICES: [Key; 5] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
 const TINT_CUSTOM: usize = 5;
@@ -183,12 +178,6 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             let p = config::POSITIONS[(v.round() as usize).min(config::POSITIONS.len() - 1)];
             let changed = c.dock_position != p;
             c.dock_position = p.into();
-            return changed;
-        }
-        Key::DockStyle => {
-            let s = DOCK_STYLES[(v.round() as usize).min(DOCK_STYLES.len() - 1)];
-            let changed = c.dock_style != s;
-            c.dock_style = s.into();
             return changed;
         }
         Key::FullscreenReveal => Some(&mut c.fullscreen_reveal),
@@ -306,6 +295,8 @@ enum Row {
     /// grey explanation under the rows above
     Note(&'static str),
     /// colour dots for a choice, the last one opening the colour picker
+    /// Legacy dock-tint colour swatches; hidden in capsule, draw code removed with classic cleanup.
+    #[allow(dead_code)]
     Swatches(Key, &'static str),
 }
 
@@ -336,7 +327,7 @@ const TITLE_H: f32 = 22.0;
 const PANES: [(&str, char, (u8, u8, u8)); 6] = [
     ("Dock", '\u{E75B}', (10, 132, 255)),
     ("Appearance", '\u{E790}', (191, 90, 242)),
-    ("Menu Bar", '\u{E700}', (90, 96, 110)),
+    ("Taskbar", '\u{E700}', (90, 96, 110)),
     ("Desktop", '\u{E7F4}', (48, 176, 199)),
     ("Animation", '\u{E945}', (255, 149, 0)),
     ("General", '\u{E713}', (142, 142, 147)),
@@ -352,18 +343,11 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
     match p {
         0 => {
-            // Capsule mode uses its own proportional scale; the classic IconSize value stays untouched.
-            let size_row = if c.dock_style == "capsule" {
-                Row::Slider(Key::CapsuleScale, "Capsule size", config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1)
-            } else {
-                Row::Slider(Key::IconSize, "Size", 32.0, 96.0)
-            };
             v.push(("", vec![
-                size_row,
+                Row::Slider(Key::CapsuleScale, "Capsule size", config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1),
                 Row::Slider(Key::Magnify, "Magnification", 1.0, 3.0),
                 Row::Slider(Key::DockGap, "Distance from the screen edge", config::DOCK_GAP.0, config::DOCK_GAP.1),
                 Row::Menu(Key::DockPosition, "Dock position screen", &POS_NAMES),
-                Row::Choice(Key::DockStyle, "Dock style", &DOCK_STYLE_NAMES),
             ]));
             let mut dock = vec![
                 Row::Switch(Key::AutoHide, "Automatically hide the dock"),
@@ -375,20 +359,12 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             dock.extend([
                 Row::Switch(Key::WindowDots, "A dot for each window"),
                 Row::Switch(Key::ClickCycles, "Click cycles through an app's windows"),
-                Row::Switch(Key::Downloads, "Show Downloads stack"),
-                Row::Switch(Key::Batteries, "Wireless device batteries"),
                 Row::Switch(Key::Badges, "Notification badges"),
             ]);
             v.push(("", dock));
         }
         1 => {
-            let mut glass = vec![
-                Row::Switch(Key::LiveGlass, "Show windows through the glass"),
-                Row::Switch(Key::Tiles, "Icons on rounded tiles"),
-                Row::Choice(Key::DockTint, "Glass tint", &TINT_NAMES),
-            ];
-            if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
-            if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
+            let glass = vec![Row::Switch(Key::LiveGlass, "Show windows through the glass")];
             v.push(("Glass", glass));
             v.push(("", vec![Row::Dropdown(Key::InterfaceFont), Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES)]));
             let mut xmas = vec![Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES)];
@@ -396,15 +372,13 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Christmas", xmas));
         }
         2 => {
-            let mut bar = vec![Row::Switch(Key::MenuBar, "Menu bar")];
-            if c.menu_bar {
-                bar.push(Row::Switch(Key::BatteryPct, "Battery percentage"));
-                bar.push(Row::Switch(Key::TrayIcons, "Tray icons in the menu bar"));
-                bar.push(Row::Switch(Key::AiUsage, "AI usage in the menu bar"));
-                if c.ai_usage { bar.push(Row::Switch(Key::ClaudeOAuth, "Claude limits from your Claude login")); }
-                bar.push(Row::Switch(Key::MenuBarSolid, "Solid menu bar when a window is maximized"));
-                bar.push(Row::Switch(Key::MenuBarFullscreen, "Menu bar over full-screen apps"));
-            }
+            // Capsule has no top menu bar, but these switches drive the status capsule's items.
+            let mut bar = vec![
+                Row::Switch(Key::BatteryPct, "Battery percentage"),
+                Row::Switch(Key::TrayIcons, "Tray icons in the menu bar"),
+                Row::Switch(Key::AiUsage, "AI usage in the menu bar"),
+            ];
+            if c.ai_usage { bar.push(Row::Switch(Key::ClaudeOAuth, "Claude limits from your Claude login")); }
             v.push(("", bar));
             v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
         }
@@ -516,19 +490,13 @@ impl Settings {
 
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
-        for style in config::DOCK_STYLES {
-            let mut every = Config::default();
-            every.dock_style = style.into();
-            (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
-            (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-            if let Some(r) = (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
-                Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
-                _ => None,
-            }) {
-                return Some(r);
-            }
-        }
-        None
+        let mut every = Config::default();
+        (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
+        (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
+        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
+            Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
+            _ => None,
+        })
     }
 
     fn key_of(id: u32) -> Option<Key> {
@@ -714,7 +682,7 @@ impl Settings {
 fn value_of(c: &Config, k: Key) -> f64 {
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     match k {
-        Key::IconSize => c.icon_size,
+        Key::IconSize => c.icon_size, // legacy Config field, no row in capsule Settings
         Key::CapsuleScale => c.capsule_scale,
         Key::Magnify => c.magnify,
         Key::GenieMs => c.genie_ms,
@@ -727,7 +695,6 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Seasonal => SEASONS.iter().position(|l| *l == c.seasonal).unwrap_or(0) as f64,
         Key::WindowPreview => PREVIEWS.iter().position(|l| *l == c.window_preview).unwrap_or(0) as f64,
         Key::DockPosition => config::POSITIONS.iter().position(|l| *l == c.dock_position).unwrap_or(1) as f64,
-        Key::DockStyle => DOCK_STYLES.iter().position(|l| *l == c.dock_style).unwrap_or(0) as f64,
         Key::FullscreenReveal => b(c.fullscreen_reveal),
         Key::WindowDots => b(c.window_dots),
         Key::ClickCycles => b(c.click_cycles),
@@ -775,12 +742,12 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 51] = [
+const ALL: [Key; 50] = [
     Key::IconSize, Key::CapsuleScale, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
-    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::DockStyle, Key::MenuBarSolid,
+    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
     Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::OpenAtLogin,
 ];
 
@@ -1142,24 +1109,10 @@ mod tests {
     }
 
     #[test]
-    fn dock_style_switch_applies_and_round_trips() {
-        let mut c = Config::default();
-        assert_eq!(value_of(&c, Key::DockStyle), 0.0);
-        assert!(apply(&mut c, Key::DockStyle, 1.0));
-        assert_eq!(c.dock_style, "classic");
-        assert!(!apply(&mut c, Key::DockStyle, 1.0));
-        assert_eq!(value_of(&c, Key::DockStyle), 1.0);
-        assert!(apply(&mut c, Key::DockStyle, 0.0));
-        assert_eq!(c.dock_style, "capsule");
-        let row = CHOICES.iter().position(|&k| k == Key::DockStyle).unwrap() as u32;
-        assert!(ID_CHOICE + 10 * row + DOCK_STYLE_NAMES.len() as u32 - 1 < ID_CHOICE + 10 * CHOICES.len() as u32);
-    }
-
-    #[test]
     fn capsule_scale_slider_scales_and_clamps_independently_of_classic_size() {
         assert_eq!(Config::default().capsule_scale, 1.0);
         assert_eq!(Settings::range(Key::CapsuleScale), Some((config::CAPSULE_SCALE.0, config::CAPSULE_SCALE.1)));
-        assert_eq!(Settings::range(Key::IconSize), Some((32.0, 96.0)));
+        assert_eq!(Settings::range(Key::IconSize), None, "classic size slider is not shown in capsule Settings");
         let mut c = Config::default();
         assert!(apply(&mut c, Key::CapsuleScale, 1.24));
         assert_eq!(c.capsule_scale, 1.25);
@@ -1173,10 +1126,9 @@ mod tests {
 
         let capsule_groups = pane_groups(0, &Config::default());
         assert!(capsule_groups[0].1.iter().any(|r| matches!(r, Row::Slider(Key::CapsuleScale, ..))));
-        let mut classic = Config::default();
-        classic.dock_style = "classic".into();
-        let classic_groups = pane_groups(0, &classic);
-        assert!(classic_groups[0].1.iter().any(|r| matches!(r, Row::Slider(Key::IconSize, ..))));
+        assert!(!capsule_groups[0].1.iter().any(|r| matches!(r, Row::Slider(Key::IconSize, ..))));
+        let flat: Vec<Row> = (0..PANES.len()).flat_map(|p| pane_groups(p, &Config::default())).flat_map(|(_, rows)| rows).collect();
+        assert!(!flat.iter().any(|r| matches!(r, Row::Switch(Key::MenuBar | Key::Downloads | Key::Batteries | Key::MenuBarSolid, _))));
     }
 
     #[test]

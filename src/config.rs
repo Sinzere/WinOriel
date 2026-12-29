@@ -135,8 +135,6 @@ pub const DOCK_GAP: (f64, f64) = (0.0, 24.0);
 /// `DockPosition` values, in the order Settings shows them.
 pub const POSITIONS: [&str; 3] = ["left", "bottom", "right"];
 
-/// `DockStyle` values, in the order Settings shows them.
-pub const DOCK_STYLES: [&str; 2] = ["capsule", "classic"];
 
 /// Screen edge the dock sits on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -607,11 +605,9 @@ impl Config {
                 c.dock_position = l;
             }
         }
-        if let Some(l) = v.remove("DockStyle").and_then(|x| x.as_str().map(String::from)) {
-            if DOCK_STYLES.contains(&l.as_str()) {
-                c.dock_style = l;
-            }
-        }
+        // The classic Mac dock is retired: any legacy DockStyle ("classic" or other) loads as capsule and is
+        // rewritten as "capsule" on the next save. Unknown keys stay in `extra` untouched.
+        v.remove("DockStyle");
         if let Some(Value::Array(r)) = v.remove("Recent") {
             c.recent = r.into_iter().filter(|x| x.get("Key").and_then(|k| k.as_str()).is_some()).collect();
         }
@@ -1131,22 +1127,18 @@ mod tests {
     }
 
     #[test]
-    fn dock_style_defaults_to_capsule_and_round_trips() {
+    fn dock_style_is_always_capsule_and_unknown_keys_survive() {
         assert_eq!(Config::default().dock_style, "capsule");
         assert_eq!(Config::default().to_value()["DockStyle"], Value::String("capsule".into()));
-        for style in DOCK_STYLES {
+        for style in ["capsule", "classic", "grid"] {
             let parsed = Config::from_value(Some(json!({ "DockStyle": style, "AppsInDock": true }))).unwrap();
-            assert_eq!(parsed.dock_style, style);
+            assert_eq!(parsed.dock_style, "capsule");
             let again = Config::from_value(Some(parsed.to_value())).unwrap();
-            assert_eq!(again.dock_style, style);
+            assert_eq!(again.dock_style, "capsule");
         }
-        let odd = Config::from_value(Some(json!({ "DockStyle": "grid", "AppsInDock": true }))).unwrap();
-        assert_eq!(odd.dock_style, "capsule");
-        let legacy = Config::from_value(Some(json!({ "IconSize": 40.0, "AppsInDock": true }))).unwrap();
-        assert_eq!(legacy.dock_style, "capsule");
         let unknown = Config::from_value(Some(json!({ "DockStyle": "classic", "FutureSetting": 7, "AppsInDock": true }))).unwrap();
         let saved = unknown.to_value();
-        assert_eq!(saved["DockStyle"], Value::String("classic".into()));
+        assert_eq!(saved["DockStyle"], Value::String("capsule".into()));
         assert_eq!(saved["FutureSetting"], json!(7));
     }
 
@@ -1204,7 +1196,7 @@ mod tests {
             Key::AiUsage, Key::ClaudeOAuth, Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed,
             Key::HideDelay, Key::HideSpeed, Key::ReduceMotion, Key::Language, Key::InterfaceFont, Key::LaunchpadStyle,
             Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened, Key::DockTint,
-            Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::DockStyle, Key::MenuBarSolid,
+            Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
             Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen,
         ];
         for &k in KEYS {

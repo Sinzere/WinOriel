@@ -820,9 +820,10 @@ pub struct Dock {
 }
 
 impl Dock {
-    /// The new taskbar look: one dark pill for app icons and one for system status.
+    /// The capsule taskbar is the only dock style: a dark pill for app icons and one for system status.
+    /// Classic dock branches stay only until the classic code is removed in cleanup.
     fn capsule(&self) -> bool {
-        self.cfg.dock_style == "capsule"
+        true
     }
 
     fn status_options(&self) -> capsule::StatusOptions {
@@ -2491,8 +2492,6 @@ impl Dock {
             HideStack,
             ForgetRecent,
             ToggleRecents,
-            ToggleStack,
-            ToggleBatteries,
             HideBatteries,
             BtSettings,
         }
@@ -2509,8 +2508,6 @@ impl Dock {
                 add(Entry::item(if self.cfg.auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" }), Some(Do::Hide));
                 add(Entry::Sep, None);
                 add(Entry::item("Show Recent Apps").checked(self.cfg.show_recents), Some(Do::ToggleRecents));
-                add(Entry::item("Show Downloads Stack").checked(self.cfg.downloads_stack), Some(Do::ToggleStack));
-                add(Entry::item("Show Batteries").checked(self.cfg.dock_batteries), Some(Do::ToggleBatteries));
                 add(Entry::Sep, None);
                 add(Entry::item("Launchpad"), Some(Do::Launchpad));
                 add(Entry::item("Dock Settings…"), Some(Do::Settings));
@@ -2675,20 +2672,10 @@ impl Dock {
                 self.persist();
                 self.refresh(false);
             }
-            Do::ToggleStack => {
-                self.cfg.downloads_stack = !self.cfg.downloads_stack;
-                self.persist();
-                self.refresh(false);
-            }
             Do::HideStack => {
                 self.cfg.downloads_stack = false;
                 self.persist();
                 self.items[i].leaving = true;
-                self.refresh(false);
-            }
-            Do::ToggleBatteries => {
-                self.cfg.dock_batteries = !self.cfg.dock_batteries;
-                self.persist();
                 self.refresh(false);
             }
             Do::HideBatteries => {
