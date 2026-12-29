@@ -69,26 +69,33 @@ fn tile_card(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, t: &TileArgs<'_>) {
     let aw = if arrow { 22.0 } else { 0.0 };
     let body_hov = ui.hit(id, x, y, w - aw, h);
     let arr_hov = if arrow { ui.hit(id.wrapping_add(0x100), x + w - aw, y, aw, h) } else { false };
+    let light_mode = ui.dark_fg;
     let bg = if t.on {
         if body_hov || arr_hov { (0x10, 0x86, 0xE8, 0xFF) } else { WIN_ACCENT }
+    } else if light_mode {
+        if body_hov || arr_hov { (0xE0, 0xE5, 0xEE, 0xFF) } else { (0xF5, 0xF7, 0xFA, 0xFF) }
     } else if body_hov || arr_hov {
         (0x3A, 0x3A, 0x40, 0xFF)
     } else {
         CARD_BG
     };
+    // Light tiles supply their own dark-on-light colours and skip Ui's global white-to-dark remap.
+    let prev_dark = ui.dark_fg;
+    ui.dark_fg = false;
     ui.fill(x, y, w, h, 4.0, bg);
     if !t.on {
-        ui.outline(x, y, w, h, 4.0, 1.0, white(0x12));
+        ui.outline(x, y, w, h, 4.0, 1.0, if light_mode { (0x14, 0x18, 0x20, 0x18) } else { white(0x12) });
     }
-    let fg = white(0xF5);
+    let fg = if !t.on && light_mode { (20, 22, 26, 0xF5) } else { white(0xF5) };
     if arrow {
-        ui.line(x + w - aw - 0.5, y + 6.0, x + w - aw - 0.5, y + h - 6.0, 1.0, white(0x18));
+        ui.line(x + w - aw - 0.5, y + 6.0, x + w - aw - 0.5, y + h - 6.0, 1.0, if light_mode && !t.on { (20, 22, 26, 0x20) } else { white(0x18) });
         ui.glyph(x + w - aw / 2.0, y + h / 2.0, '\u{E70D}', 11.0, fg);
     }
     let icx = x + (w - aw) / 2.0;
     ui.glyph(icx, y + 24.0, t.icon, 18.0, fg);
     let lw = ui.text_w(t.label, 11.5, 400).min(w - aw - 8.0);
     ui.text_mid(icx - lw / 2.0, y + 53.0, t.label, 11.5, 400, fg, w - aw - 8.0);
+    ui.dark_fg = prev_dark;
 }
 
 struct SliderArgs {

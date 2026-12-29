@@ -82,6 +82,8 @@ pub enum DockEv {
     Down,
     Up,
     RightUp,
+    /// an attached context menu window event (hwnd, event)
+    Menu(isize, menu::MenuEv),
     /// the wheel button was let go: another window of the app under it
     MiddleUp,
     Refresh,
@@ -149,19 +151,6 @@ struct GlassPaint {
     dpi: f64,
 }
 
-/// Source-over blend of an sRGB `rgb` tint with `alpha` (0..1) onto premultiplied BGRA pixels.
-fn composite_tint(data: &mut [u8], rgb: (u8, u8, u8), alpha: f32) {
-    let pa = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
-    if pa == 0 {
-        return;
-    }
-    let inv = 255 - pa;
-    for px in data.chunks_exact_mut(4) {
-        px[0] = (px[0] as u32 * inv / 255 + rgb.2 as u32 * pa / 255).min(255) as u8;
-        px[1] = (px[1] as u32 * inv / 255 + rgb.1 as u32 * pa / 255).min(255) as u8;
-        px[2] = (px[2] as u32 * inv / 255 + rgb.0 as u32 * pa / 255).min(255) as u8;
-    }
-}
 
 type BehindCache = (windows::Win32::Foundation::RECT, u64, usize, Pixmap, (i32, i32));
 
@@ -172,19 +161,17 @@ fn paint_glass_pills(pm: &mut tiny_skia::PixmapMut, rects: &[(f64, f64)], behind
         if width <= 1.0 {
             continue;
         }
-        let gx = ((left + style.sox) as f32) * d;
-        let gy = ((style.pt + style.soy) as f32) * d;
         if let Some(c) = behind {
-            if let Some((mut glass, ox, oy)) = gfx::liquid_glass(
-                &c.3, gx, gy, (width as f32) * d, (style.phgt as f32) * d, (style.phgt as f32) * d / 2.0,
-                (12.0 * style.dpi * scale) as f32,
-                (style.win_x as f32 * d, style.win_y as f32 * d), (c.0.left as f32, c.0.top as f32),
-            ) {
-                composite_tint(glass.data_mut(), style.rgb, style.tint_a);
-                gfx::blit_over(pm, &glass, ox, oy);
-                continue;
+            if let Some(pill) = gfx::rrect(left as f32, style.pt as f32, width as f32, style.phgt as f32, (style.phgt as f32) / 2.0) {
+                let tf = Transform::from_scale(d, d).pre_translate(style.sox as f32, style.soy as f32);
+                if let Some(pwin) = pill.transform(tf) {
+                    if crate::capsule::paint_glass_into(pm, &pwin, style.rgb, style.tint_a, Some((c.0, &c.3)), (style.win_x as f32 * d, style.win_y as f32 * d)) {
+                        continue;
+                    }
+                }
             }
         }
+        let _ = scale;
         // Fallback before the first backdrop arrives (or if capture is unsupported): tinted frosted look.
         let base_a = (style.tint_a * 255.0).clamp(0.68 * 255.0, 255.0) as u8;
         if let Some(pill) = gfx::rrect(left as f32, style.pt as f32, width as f32, style.phgt as f32, (style.phgt as f32) / 2.0) {
@@ -770,6 +757,46 @@ fn now_secs(t: Instant, base: Instant) -> f64 {
 
 // ------------------------------------------------------------------ the dock
 
+enum DockMenuAct {
+    Hide,
+    QuitDock,
+    Settings,
+    Launchpad,
+    OpenTrash,
+    EmptyTrash,
+    Activate(HWND),
+    Launch,
+    NewWindow,
+    ShowAll,
+    MinimizeAll,
+    CloseAll,
+    Unpin,
+    Keep,
+    Explorer,
+    QuitApp,
+    ChangeIcon,
+    ResetIcon,
+    HideStack,
+    ForgetRecent,
+    ToggleRecents,
+    HideBatteries,
+    BtSettings,
+}
+
+enum MenuTarget {
+    /// Context menu for one app capsule item, tracked by key across refreshes.
+    ItemKey(String),
+    /// Menu opened on the app capsule plate itself (between icons / padding).
+    Plate(usize),
+}
+
+struct DockMenu {
+    ui: menu::BubbleMenu,
+    acts: Vec<Option<DockMenuAct>>,
+    idx: Option<usize>,
+    target: MenuTarget,
+}
+
 pub struct Dock {
     pub hwnd: HWND,
     pub cfg: Config,
@@ -812,6 +839,11 @@ pub struct Dock {
     label: Option<(String, Pixmap)>,
     label_alpha: f64,
     menu_up: bool, // a dock menu is open: no hover label over it
+    bubble_menu: Option<DockMenu>,
+    /// A status bubble flyout is open: keep the capsule shown so the bubble stays attached.
+    popup_hold: bool,
+    /// Swallow the button-up after a click that only dismissed the bubble menu.
+    swallow_up: bool,
     drag_files: bool, // files are dragged over the dock: publish drop zones
     label_at: (f64, f64, f64, f64),
     hovered: Option<usize>,
@@ -940,6 +972,56 @@ impl Dock {
         let right = ((self.win_x() + self.status_left + sr + ox) * dpi).round() as i32;
         let top = ((self.win_y() + py + oy) * dpi).round() as i32 - (4.0 * dpi).round() as i32;
         Some((right, top))
+    }
+
+    /// Screen-px bounds of the status capsule for a bubble flyout that merges into it.
+    pub fn status_bubble_anchor(&self, kind: BarExtra) -> Option<capsule::BubbleAnchor> {
+        if !self.capsule() || kind == BarExtra::Settings {
+            return None;
+        }
+        let (_, py, _, plh) = self.plate_box();
+        let (ox, oy) = self.slide_offset();
+        let left = ((self.win_x() + self.status_left + ox) * self.dpi).round() as i32;
+        let right = ((self.win_x() + self.status_left + self.status_w + ox) * self.dpi).round() as i32;
+        let top = ((self.win_y() + py + oy) * self.dpi).round() as i32;
+        Some(capsule::BubbleAnchor { left_px: left, right_px: right, top_px: top, radius_dip: (plh / 2.0) as f32 })
+    }
+
+    /// Screen-px bounds of the app capsule pill `g` (start / pinned / recent) for a bubble.
+    fn app_plate_bubble_anchor(&self, g: usize) -> Option<capsule::BubbleAnchor> {
+        if !self.capsule() || !matches!(self.edge(), DockEdge::Bottom) || g >= APP_CAPSULE_PLATES {
+            return None;
+        }
+        let (left, w) = self.app_plates[g];
+        if w <= 1.0 {
+            return None;
+        }
+        let (_, py, _, plh) = self.plate_box();
+        let (ox, oy) = self.slide_offset();
+        Some(capsule::BubbleAnchor {
+            left_px: ((self.win_x() + left + ox) * self.dpi).round() as i32,
+            right_px: ((self.win_x() + left + w + ox) * self.dpi).round() as i32,
+            top_px: ((self.win_y() + py + oy) * self.dpi).round() as i32,
+            radius_dip: (plh / 2.0) as f32,
+        })
+    }
+
+    /// Screen-px bounds of the app capsule pill an icon belongs to (for a connected context bubble).
+    fn icon_bubble_anchor(&self, i: usize) -> Option<capsule::BubbleAnchor> {
+        if !self.capsule() || !matches!(self.edge(), DockEdge::Bottom) || i >= self.items.len() {
+            return None;
+        }
+        let it = &self.items[i];
+        let pref = if it.start || it.pinned() { 1 } else { 2 };
+        let order = [pref, 1, 0, 2];
+        order.into_iter().find_map(|g| self.app_plate_bubble_anchor(g))
+    }
+
+    fn app_plate_at(&self, x_dip: f64) -> Option<usize> {
+        (0..APP_CAPSULE_PLATES).find(|&g| {
+            let (left, w) = self.app_plates[g];
+            w > 1.0 && x_dip >= left - 2.0 && x_dip <= left + w + 2.0
+        })
     }
 
     fn b(&self) -> f64 {
@@ -1128,7 +1210,7 @@ impl Dock {
         Dock {
             hwnd, cfg, display, config_dirty: false, cfg_base_json, disk_hash, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, plate_base: None, glass_layer: None, over: None, wall_strip: None,
-            label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
+            label: None, label_alpha: 0.0, menu_up: false, bubble_menu: None, popup_hold: false, swallow_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0,
             plate_w: 0.0, app_plates: [(0.0, 0.0); APP_CAPSULE_PLATES], status_left: 0.0, status_w: 0.0, resource_left: 0.0, resource_w: 0.0, status_item_boxes: Vec::new(), resource_item_boxes: Vec::new(), status_hover: None, stats: SystemStats::default(), stats_sampler: Sampler::new(), net: Net::Off, ai_gen: u64::MAX, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, awake: false, hidden: false,
             fullscreen: false, fs_edge_since: None,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
@@ -1173,6 +1255,7 @@ impl Dock {
     }
 
     pub fn shutdown(&mut self) {
+        self.close_bubble_menu();
         self.unreserve();
         unsafe {
             let _ = DeregisterShellHookWindow(self.hwnd);
@@ -1628,6 +1711,7 @@ impl Dock {
 
     /// Take the dock off the screen under a full-screen app.
     fn conceal(&mut self) {
+        self.close_bubble_menu();
         previews_hide();
         if self.pressed.take().is_some() {
             unsafe {
@@ -2548,137 +2632,133 @@ impl Dock {
         unsafe {
             let _ = GetCursorPos(&mut p);
         }
-        enum Do {
-            Hide,
-            QuitDock,
-            Settings,
-            Launchpad,
-            OpenTrash,
-            EmptyTrash,
-            Activate(HWND),
-            Launch,
-            NewWindow,
-            ShowAll,
-            MinimizeAll,
-            CloseAll,
-            Unpin,
-            Keep,
-            Explorer,
-            QuitApp,
-            ChangeIcon,
-            ResetIcon,
-            HideStack,
-            ForgetRecent,
-            ToggleRecents,
-            HideBatteries,
-            BtSettings,
-        }
         let mut entries: Vec<Entry> = Vec::new();
-        let mut acts: Vec<Option<Do>> = Vec::new();
-        let mut add = |e: Entry, d: Option<Do>| {
+        let mut acts: Vec<Option<DockMenuAct>> = Vec::new();
+        let mut add = |e: Entry, d: Option<DockMenuAct>| {
             entries.push(e);
             acts.push(d);
         };
-        let anchor;
+        let anchor: Anchor;
+        let mut bubble: Option<(capsule::BubbleAnchor, MenuTarget)> = None;
         match idx {
             None => {
+                if self.capsule() && matches!(self.edge(), DockEdge::Bottom) {
+                    if let Some(g) = self.app_plate_at(mx) {
+                        if let Some(a) = self.app_plate_bubble_anchor(g) {
+                            bubble = Some((a, MenuTarget::Plate(g)));
+                        }
+                    }
+                }
                 // the plate between icons (the divider on macOS): dock settings
-                add(Entry::item(if self.cfg.auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" }), Some(Do::Hide));
+                add(Entry::item(if self.cfg.auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" }), Some(DockMenuAct::Hide));
                 add(Entry::Sep, None);
-                add(Entry::item("Show Recent Apps").checked(self.cfg.show_recents), Some(Do::ToggleRecents));
+                add(Entry::item("Show Recent Apps").checked(self.cfg.show_recents), Some(DockMenuAct::ToggleRecents));
                 add(Entry::Sep, None);
-                add(Entry::item("Launchpad"), Some(Do::Launchpad));
-                add(Entry::item("Dock Settings…"), Some(Do::Settings));
+                add(Entry::item("Launchpad"), Some(DockMenuAct::Launchpad));
+                add(Entry::item("Dock Settings…"), Some(DockMenuAct::Settings));
                 if !self.cfg.menu_bar {
                     add(Entry::Sep, None);
-                    add(Entry::item("Quit WinOriel"), Some(Do::QuitDock));
+                    add(Entry::item("Quit WinOriel"), Some(DockMenuAct::QuitDock));
                 }
                 anchor = Anchor::Point(p.x, p.y);
             }
             Some(i) => {
+                bubble = self.icon_bubble_anchor(i).map(|a| (a, MenuTarget::ItemKey(self.items[i].key.clone())));
                 let it = &self.items[i];
                 if it.start {
-                    add(Entry::item("Dock Settings…"), Some(Do::Settings));
+                    add(Entry::item("Dock Settings…"), Some(DockMenuAct::Settings));
                 } else if it.stack {
-                    add(Entry::item("Open Downloads"), Some(Do::Launch));
-                    add(Entry::item("Remove from Dock"), Some(Do::HideStack));
+                    add(Entry::item("Open Downloads"), Some(DockMenuAct::Launch));
+                    add(Entry::item("Remove from Dock"), Some(DockMenuAct::HideStack));
                 } else if it.batteries {
-                    add(Entry::item("Bluetooth & devices…"), Some(Do::BtSettings));
-                    add(Entry::item("Remove from Dock"), Some(Do::HideBatteries));
+                    add(Entry::item("Bluetooth & devices…"), Some(DockMenuAct::BtSettings));
+                    add(Entry::item("Remove from Dock"), Some(DockMenuAct::HideBatteries));
                 } else if it.trash {
-                    add(Entry::item("Open"), Some(Do::OpenTrash));
-                    add(Entry::item("Empty Recycle Bin"), Some(Do::EmptyTrash));
+                    add(Entry::item("Open"), Some(DockMenuAct::OpenTrash));
+                    add(Entry::item("Empty Recycle Bin"), Some(DockMenuAct::EmptyTrash));
                 } else if it.launch.as_deref() == Some(APPS_ITEM) {
-                    add(Entry::item("Open"), Some(Do::Launch));
+                    add(Entry::item("Open"), Some(DockMenuAct::Launch));
                     add(Entry::Sep, None);
-                    add(Entry::item("WinOriel Settings…"), Some(Do::Settings));
+                    add(Entry::item("WinOriel Settings…"), Some(DockMenuAct::Settings));
                     if it.pinned() {
-                        add(Entry::item("Remove from Dock"), Some(Do::Unpin));
+                        add(Entry::item("Remove from Dock"), Some(DockMenuAct::Unpin));
                     }
                 } else {
                     for w in it.wins.iter().take(12) {
                         let t: String = if w.title.chars().count() > 48 { w.title.chars().take(47).chain(Some('…')).collect() } else { w.title.clone() };
-                        add(Entry::named(t), Some(Do::Activate(w.hwnd)));
+                        add(Entry::named(t), Some(DockMenuAct::Activate(w.hwnd)));
                     }
                     if it.running() {
                         add(Entry::Sep, None);
                     }
                     if it.running() {
-                        add(Entry::item("New Window").gesture("Shift+Click"), Some(Do::NewWindow));
+                        add(Entry::item("New Window").gesture("Shift+Click"), Some(DockMenuAct::NewWindow));
                     } else if it.launch.is_some() {
-                        add(Entry::item("Open"), Some(Do::Launch));
+                        add(Entry::item("Open"), Some(DockMenuAct::Launch));
                     }
                     if it.wins.len() >= 2 {
-                        add(Entry::item("Show All Windows"), Some(Do::ShowAll));
-                        add(Entry::item("Minimize All"), Some(Do::MinimizeAll));
-                        add(Entry::item("Close All Windows"), Some(Do::CloseAll));
+                        add(Entry::item("Show All Windows"), Some(DockMenuAct::ShowAll));
+                        add(Entry::item("Minimize All"), Some(DockMenuAct::MinimizeAll));
+                        add(Entry::item("Close All Windows"), Some(DockMenuAct::CloseAll));
                         add(Entry::Sep, None);
                     }
                     if !it.pinned() && !it.running() && self.cfg.recent.iter().any(|r| r["Key"] == it.key.as_str()) {
-                        add(Entry::item("Remove from Recents"), Some(Do::ForgetRecent));
+                        add(Entry::item("Remove from Recents"), Some(DockMenuAct::ForgetRecent));
                     }
                     if it.pinned() {
-                        add(Entry::item(if self.capsule() { "Unpin from Taskbar" } else { "Remove from Dock" }), Some(Do::Unpin));
+                        add(Entry::item(if self.capsule() { "Unpin from Taskbar" } else { "Remove from Dock" }), Some(DockMenuAct::Unpin));
                     } else if it.launch.is_some() {
-                        add(Entry::item(if self.capsule() { "Pin to Taskbar" } else { "Keep in Dock" }), Some(Do::Keep));
+                        add(Entry::item(if self.capsule() { "Pin to Taskbar" } else { "Keep in Dock" }), Some(DockMenuAct::Keep));
                     }
                     if it.exe.as_ref().is_some_and(|e| std::path::Path::new(e).exists()) {
-                        add(Entry::item("Show in Explorer"), Some(Do::Explorer));
+                        add(Entry::item("Show in Explorer"), Some(DockMenuAct::Explorer));
                     }
-                    add(Entry::item("Change Icon…"), Some(Do::ChangeIcon));
+                    add(Entry::item("Change Icon…"), Some(DockMenuAct::ChangeIcon));
                     if self.cfg.icon_overrides.contains_key(&it.key) {
-                        add(Entry::item("Reset Icon"), Some(Do::ResetIcon));
+                        add(Entry::item("Reset Icon"), Some(DockMenuAct::ResetIcon));
                     }
                     add(Entry::Sep, None);
-                    add(Entry::item("Dock Settings…"), Some(Do::Settings));
+                    add(Entry::item("Dock Settings…"), Some(DockMenuAct::Settings));
                     if it.running() {
                         add(Entry::Sep, None);
-                        add(Entry::item("Quit"), Some(Do::QuitApp));
+                        add(Entry::item("Quit"), Some(DockMenuAct::QuitApp));
                     }
                 }
                 // inward from the icon: above a bottom dock, beside a side dock
                 anchor = self.menu_anchor(i);
             }
         }
+        if let Some((ba, target)) = bubble {
+            if let Some(ui) = menu::BubbleMenu::open(self.hwnd, entries, ba, dpi) {
+                self.menu_up = true;
+                self.label_alpha = 0.0;
+                self.bubble_menu = Some(DockMenu { ui, acts, idx, target });
+                self.wake();
+            }
+            return None;
+        }
         let chosen = self.popup(&entries, anchor, dpi);
         self.wake();
         let d = chosen.and_then(|c| acts.get_mut(c).and_then(|a| a.take()))?;
-        let i = idx.unwrap_or(0);
+        self.run_context_action(d, idx.unwrap_or(0))
+    }
+
+    fn run_context_action(&mut self, d: DockMenuAct, i: usize) -> Option<Act> {
         match d {
-            Do::Hide => self.set_auto_hide(!self.cfg.auto_hide),
-            Do::QuitDock => return Some(Act::Quit),
-            Do::Settings => return Some(Act::OpenSettings),
-            Do::Launchpad => return Some(Act::OpenLaunchpad),
-            Do::OpenTrash => shell::launch(TRASH),
-            Do::EmptyTrash => {
+            DockMenuAct::Hide => self.set_auto_hide(!self.cfg.auto_hide),
+            DockMenuAct::QuitDock => return Some(Act::Quit),
+            DockMenuAct::Settings => return Some(Act::OpenSettings),
+            DockMenuAct::Launchpad => return Some(Act::OpenLaunchpad),
+            DockMenuAct::OpenTrash => shell::launch(TRASH),
+            DockMenuAct::EmptyTrash => {
                 unsafe {
                     let _ = SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), 0);
                 }
                 // the full ↔ empty icon arrives with the next refresh
                 shell_tiles_stale();
             }
-            Do::Activate(h) => shell::activate(h),
-            Do::Launch => {
+            DockMenuAct::Activate(h) => shell::activate(h),
+            DockMenuAct::Launch => {
                 if self.items[i].launch.as_deref() == Some(APPS_ITEM) {
                     return Some(Act::OpenLaunchpad);
                 }
@@ -2686,8 +2766,8 @@ impl Dock {
                     shell::launch(&l);
                 }
             }
-            Do::NewWindow => self.open_new_window(i),
-            Do::ShowAll => {
+            DockMenuAct::NewWindow => self.open_new_window(i),
+            DockMenuAct::ShowAll => {
                 // the ones on screen come up together, in the order they are in; minimized ones follow out of the icon
                 let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
                 let iconic = |h: &HWND| unsafe { IsIconic(*h) }.as_bool();
@@ -2702,7 +2782,7 @@ impl Dock {
                 }
                 return Some(Act::Restore { front, minimized });
             }
-            Do::MinimizeAll => {
+            DockMenuAct::MinimizeAll => {
                 let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
                 let front = self.last_app;
                 if wins.contains(&front) && !unsafe { IsIconic(front) }.as_bool() {
@@ -2716,19 +2796,19 @@ impl Dock {
                 }
                 crate::genie::minimize_all(&wins);
             }
-            Do::Unpin => self.unpin(i),
-            Do::Keep => self.keep(i),
-            Do::Explorer => {
+            DockMenuAct::Unpin => self.unpin(i),
+            DockMenuAct::Keep => self.keep(i),
+            DockMenuAct::Explorer => {
                 if let Some(e) = self.items[i].exe.clone() {
                     shell::show_in_explorer(&e);
                 }
             }
-            Do::QuitApp => {
+            DockMenuAct::QuitApp => {
                 for w in &self.items[i].wins {
                     shell::close(w.hwnd);
                 }
             }
-            Do::CloseAll => {
+            DockMenuAct::CloseAll => {
                 let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
                 if close_all_asks(wins.len()) && !confirm_close_all(self.hwnd, &self.items[i].name, wins.len()) {
                     return None;
@@ -2737,7 +2817,7 @@ impl Dock {
                     shell::close(h);
                 }
             }
-            Do::ChangeIcon => {
+            DockMenuAct::ChangeIcon => {
                 if let Some(path) = shell::pick_icon_file(self.hwnd) {
                     let key = self.items[i].key.clone();
                     self.cfg.icon_overrides.insert(key, path.into());
@@ -2745,31 +2825,31 @@ impl Dock {
                     self.reload_icon(i);
                 }
             }
-            Do::ToggleRecents => {
+            DockMenuAct::ToggleRecents => {
                 self.cfg.show_recents = !self.cfg.show_recents;
                 self.persist();
                 self.refresh(false);
             }
-            Do::HideStack => {
+            DockMenuAct::HideStack => {
                 self.cfg.downloads_stack = false;
                 self.persist();
                 self.items[i].leaving = true;
                 self.refresh(false);
             }
-            Do::HideBatteries => {
+            DockMenuAct::HideBatteries => {
                 self.cfg.dock_batteries = false;
                 self.persist();
                 self.items[i].leaving = true;
                 self.refresh(false);
             }
-            Do::BtSettings => shell::launch("ms-settings:bluetooth"),
-            Do::ForgetRecent => {
+            DockMenuAct::BtSettings => shell::launch("ms-settings:bluetooth"),
+            DockMenuAct::ForgetRecent => {
                 let key = self.items[i].key.clone();
                 self.cfg.recent.retain(|r| r["Key"] != key.as_str());
                 self.persist();
                 self.refresh(false);
             }
-            Do::ResetIcon => {
+            DockMenuAct::ResetIcon => {
                 let key = self.items[i].key.clone();
                 self.cfg.icon_overrides.remove(&key);
                 self.persist();
@@ -2824,6 +2904,83 @@ impl Dock {
         let chosen = menu::popup(self.hwnd, entries, anchor, dpi);
         self.menu_up = false;
         chosen
+    }
+
+    fn close_bubble_menu(&mut self) {
+        if self.bubble_menu.take().is_some() {
+            self.menu_up = false;
+            self.last_near = Instant::now();
+            self.wake();
+        }
+    }
+
+    fn on_bubble_menu(&mut self, hwnd: isize, ev: menu::MenuEv) -> Option<Act> {
+        let dm = self.bubble_menu.as_mut().filter(|dm| dm.ui.hwnd() == hwnd)?;
+        match dm.ui.handle(ev) {
+            menu::MenuAction::None => None,
+            menu::MenuAction::Close => {
+                self.close_bubble_menu();
+                None
+            }
+            menu::MenuAction::Chosen(row) => {
+                let DockMenu { ui, mut acts, idx, target } = self.bubble_menu.take()?;
+                drop(ui);
+                self.menu_up = false;
+                self.last_near = Instant::now();
+                let i = match &target {
+                    MenuTarget::ItemKey(k) => self.items.iter().position(|it| &it.key == k),
+                    MenuTarget::Plate(_) => None,
+                }
+                .or(idx)
+                .unwrap_or(0);
+                self.wake();
+                let d = acts.get_mut(row).and_then(|a| a.take())?;
+                self.run_context_action(d, i)
+            }
+        }
+    }
+
+    fn sync_bubble_menu(&mut self) -> bool {
+        let Some(target) = self.bubble_menu.as_ref().map(|dm| match &dm.target {
+            MenuTarget::ItemKey(k) => (k.clone(), 0usize),
+            MenuTarget::Plate(g) => (String::new(), *g),
+        }) else {
+            return false;
+        };
+        let anchor = if target.0.is_empty() {
+            self.app_plate_bubble_anchor(target.1)
+        } else {
+            self.items.iter().position(|it| it.key == target.0).and_then(|i| self.icon_bubble_anchor(i))
+        };
+        match anchor {
+            Some(a) => {
+                if let Some(dm) = self.bubble_menu.as_mut() {
+                    if dm.ui.anchor() != a {
+                        dm.ui.update_anchor(a);
+                    }
+                    return dm.ui.tick();
+                }
+                false
+            }
+            None => {
+                self.close_bubble_menu();
+                false
+            }
+        }
+    }
+
+    /// Hold the capsule in place while a status bubble flyout is open (so pointer over the flyout
+    /// neither hides the capsule nor detaches the bubble).
+    pub fn set_status_popup_open(&mut self, open: bool) {
+        if self.popup_hold != open {
+            self.popup_hold = open;
+            if open {
+                self.wake();
+            } else {
+                self.last_near = Instant::now();
+                self.wake();
+            }
+        }
     }
 
     /// Files dropped on an icon: open them with that app, or put them in the Recycle Bin on the Trash.
@@ -3038,7 +3195,7 @@ impl Dock {
         let slides = self.cfg.auto_hide || self.fullscreen;
         let mut show = true;
         if slides {
-            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || previews_open() {
+            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || previews_open() || self.popup_hold || self.bubble_menu.is_some() {
                 self.last_near = now;
             }
             // linger a moment after the pointer leaves, like macOS
@@ -3109,6 +3266,9 @@ impl Dock {
             for g in 0..APP_CAPSULE_PLATES {
                 let (left, width) = layout.plates[g];
                 self.app_plates[g] = (self.plate_left + left, width);
+            }
+            if self.sync_bubble_menu() {
+                settled = false;
             }
         } else {
             let content_w = self.width(|i| i.scale);
@@ -3564,6 +3724,15 @@ impl Dock {
             let back = self.behind.as_ref().map(|b| capsule::pixmap_lum(&b.3)).unwrap_or(0.3);
             light_fg = capsule::light_fg_for_lum(back * (1.0 - glass_tint_a) + capsule::rel_luminance(tint_rgb) * glass_tint_a);
         }
+        capsule::publish_bubble_style(capsule::PlateStyle {
+            glass: glass_mode,
+            bg: tint_rgb,
+            alpha: self.cfg.capsule_opacity.clamp(0.3, 1.0) as f32,
+            tint_a: glass_tint_a,
+            fg: if light_fg { (255, 255, 255) } else { (20, 22, 26) },
+            light_fg,
+            scale: self.cfg.capsule_scale,
+        });
 
         let mut key = self.frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
         if !glass_mode {
@@ -4253,9 +4422,30 @@ impl Dock {
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
         match e {
             DockEv::Wake => self.wake(),
-            DockEv::Down => self.on_down(),
-            DockEv::Up => return self.on_up(),
-            DockEv::RightUp => return self.context_menu(),
+            DockEv::Down => {
+                if self.bubble_menu.is_some() {
+                    self.close_bubble_menu();
+                    self.swallow_up = true;
+                    self.pressed = None;
+                } else {
+                    self.on_down();
+                }
+            }
+            DockEv::Up => {
+                if self.swallow_up {
+                    self.swallow_up = false;
+                    return None;
+                }
+                return self.on_up();
+            }
+            DockEv::RightUp => {
+                if self.bubble_menu.is_some() {
+                    self.close_bubble_menu();
+                    return None;
+                }
+                return self.context_menu();
+            }
+            DockEv::Menu(h, ev) => return self.on_bubble_menu(h, ev),
             DockEv::Refresh => {
                 if self.main_dock() {
                     self.sync_external_config();
@@ -4581,7 +4771,8 @@ mod capsule_geom_anim_tests {
 
 #[cfg(test)]
 mod glass_key_tests {
-    use super::{composite_tint, glass_key_px};
+    use crate::capsule::composite_tint;
+    use super::glass_key_px;
 
     #[test]
     fn a_left_slide_does_not_share_one_glass_key() {

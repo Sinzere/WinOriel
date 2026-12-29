@@ -175,6 +175,8 @@ pub struct Ui<'a> {
     pub pressed: Option<u32>,
     spots: &'a mut Vec<Spot>,
     pub w: f32, // content width
+    /// light bubble background: grey/white text and fills are flipped to dark ink.
+    pub dark_fg: bool,
     /// scale for text: the same as `s`, except while the Launchpad zooms in (text keeps its size, only moves)
     fs: f32,
     /// nothing is moving: scaled images may be remembered and reused
@@ -191,6 +193,14 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    fn adapt_fg(&self, c: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
+        if self.dark_fg && c.0 >= 150 && c.1 >= 150 && c.2 >= 150 && c.0.abs_diff(c.1) < 18 && c.1.abs_diff(c.2) < 18 {
+            (20, 22, 26, c.3)
+        } else {
+            c
+        }
+    }
+
     fn tf(&self) -> Transform {
         Transform::from_row(self.s, 0.0, 0.0, self.s, self.ox * self.s, self.oy * self.s)
     }
@@ -209,7 +219,7 @@ impl Ui<'_> {
         {
             let mut ui = Ui {
                 pm: &mut pm, s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
-                pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
+                pressed: self.pressed, spots: &mut *self.spots, w: self.w, dark_fg: self.dark_fg, fs: self.fs, still: self.still,
             };
             f(&mut ui);
         }
@@ -265,6 +275,7 @@ impl Ui<'_> {
     }
 
     pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: (u8, u8, u8, u8)) {
+        let c = self.adapt_fg(c);
         if c.3 == 0 || w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -298,6 +309,7 @@ impl Ui<'_> {
     }
 
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: (u8, u8, u8, u8)) {
+        let c = self.adapt_fg(c);
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
         pb.line_to(x1, y1);
@@ -359,6 +371,7 @@ impl Ui<'_> {
                 }
             }
         }
+        let color = self.adapt_fg(color);
         let Some(img) = gfx::text_ex(&text, font, (color.0, color.1, color.2)) else { return 0.0 };
         let width = (img.width() - 2) as f32 / (2.0 * self.s);
         let (x, y) = position(width, img.height() as f32 / (2.0 * self.s));
@@ -384,6 +397,7 @@ impl Ui<'_> {
     }
 
     fn draw_text(&mut self, x: f32, y: f32, s: &str, f: Font, c: (u8, u8, u8, u8)) -> f32 {
+        let c = self.adapt_fg(c);
         let Some(t) = gfx::text_ex(s, f, (c.0, c.1, c.2)) else { return 0.0 };
         let w = (t.width() as f32 - 2.0) / self.fs;
         let paint = PixmapPaint { opacity: c.3 as f32 / 255.0, ..Default::default() };
@@ -601,6 +615,10 @@ pub trait Content {
     }
 }
 
+thread_local! {
+    static BUBBLE_PASS_TOP: std::cell::Cell<(isize, i32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
@@ -632,6 +650,14 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         // back from minimized (Alt+Tab, the taskbar): paint the layered surface again
         WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
         WM_FLY_DATA => push(Ev::Fly(h.0 as isize, FlyEv::Data)),
+        WM_NCHITTEST => {
+            let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (bh, top) = BUBBLE_PASS_TOP.with(|c| c.get());
+            if bh == h.0 as isize && sy >= top {
+                // Inside the attached capsule: let clicks reach the capsule underneath the bubble overlap.
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
@@ -680,6 +706,9 @@ pub struct Flyout {
     top_px: i32,
     /// Open above the anchor (bottom taskbar) instead of below it (top menu bar).
     above: bool,
+    bubble: Option<crate::capsule::BubbleAnchor>,
+    bubble_glass: Option<(windows::Win32::Foundation::RECT, std::sync::Arc<Pixmap>)>,
+    bubble_glass_style: Option<crate::capsule::PlateStyle>,
     screen_w_px: i32,
     pos: (i32, i32),
     mouse: Option<(f32, f32)>, // content coordinates
@@ -717,22 +746,50 @@ pub struct Flyout {
 impl Flyout {
     /// Open under the menu bar item whose right edge is `right_px`; `top_px` is the bar's bottom.
     pub fn open(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, top_px: i32, dpi: f64) -> Flyout {
-        Self::open_at(kind, content, right_px, top_px, dpi, false)
+        Self::open_at(kind, content, right_px, top_px, dpi, false, None)
     }
 
     /// Open above the bottom taskbar's status capsule: `right_px` is the item's right edge and
     /// `bottom_px` is the capsule's top edge.
     pub fn open_above(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, bottom_px: i32, dpi: f64) -> Flyout {
-        Self::open_at(kind, content, right_px, bottom_px, dpi, true)
+        Self::open_at(kind, content, right_px, bottom_px, dpi, true, None)
     }
 
-    fn open_at(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, edge_px: i32, dpi: f64, above: bool) -> Flyout {
+    /// Open a bubble panel equal in width to `anchor`'s capsule and visually joined to it.
+    pub fn open_above_bubble(kind: crate::menubar::Extra, content: Box<dyn Content>, anchor: crate::capsule::BubbleAnchor, dpi: f64) -> Flyout {
+        Self::open_at(kind, content, anchor.right_px, anchor.top_px, dpi, true, Some(anchor))
+    }
+
+    pub fn is_bubble(&self) -> bool {
+        self.bubble.is_some()
+    }
+
+    /// Update the attached capsule bounds; returns true when they changed.
+    pub fn set_bubble_anchor(&mut self, anchor: crate::capsule::BubbleAnchor) -> bool {
+        if self.bubble == Some(anchor) {
+            return false;
+        }
+        self.bubble = Some(anchor);
+        true
+    }
+
+    fn clear_bubble_shared(&mut self) {
+        if self.bubble.is_some() {
+            self.bubble = None;
+            self.bubble_glass = None;
+            self.bubble_glass_style = None;
+            let hwnd_id = self.hwnd.0 as isize;
+            BUBBLE_PASS_TOP.with(|c| if c.get().0 == hwnd_id { c.set((0, 0)); });
+        }
+    }
+
+    fn open_at(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, edge_px: i32, dpi: f64, above: bool, bubble: Option<crate::capsule::BubbleAnchor>) -> Flyout {
         let dpi = content.centered_work_area().map_or(dpi, |(_, scale)| scale);
         let window = kind.is_window();
         let hwnd = create_window(window);
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
-            hwnd, kind, content, dpi: dpi as f32, right_px, top_px: edge_px, above, screen_w_px, pos: (0, 0), mouse: None, hot: None,
+            hwnd, kind, content, dpi: dpi as f32, right_px, top_px: edge_px, above, bubble, bubble_glass: None, bubble_glass_style: None, screen_w_px, pos: (0, 0), mouse: None, hot: None,
             press: None, spots: Vec::new(), surface: None, stage_pm: None, glass: None, under: None, glass_h: 0.0, tracking: false, stay_open: window, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
@@ -754,6 +811,7 @@ impl Flyout {
     }
 
     pub fn close(&mut self) {
+        self.clear_bubble_shared();
         self.content.closing();
         self.anim_timer = false;
         unsafe {
@@ -993,7 +1051,7 @@ impl Flyout {
         let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
         let mut spots = Vec::new();
         {
-            let mut ui = Ui { pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
+            let mut ui = Ui { pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, dark_fg: false, fs: s, still: e >= 1.0 };
             self.content.draw(&mut ui);
         }
         self.spots = spots;
@@ -1090,7 +1148,7 @@ impl Flyout {
         let t = if motion() && self.content.motion() { self.born.elapsed().as_secs_f32() } else { 1.0 };
         let opening = t * 1000.0 < GLASS_IN_MS;
         {
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, dark_fg: false, fs: s, still: true };
             self.content.draw(&mut ui);
         }
         self.spots = spots;
@@ -1119,6 +1177,9 @@ impl Flyout {
     }
 
     fn render_panel(&mut self) {
+        if let Some(b) = self.bubble {
+            return self.render_bubble_panel(b);
+        }
         if let Some(ch) = self.content.glass() {
             return self.render_glass(ch);
         }
@@ -1134,7 +1195,7 @@ impl Flyout {
         let mut spots = Vec::new();
         let ch = {
             let mut scratch = Pixmap::new(pw, ph_max).unwrap();
-            let mut ui = Ui { pm: &mut scratch, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { pm: &mut scratch, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, dark_fg: false, fs: s, still: true };
             self.content.draw(&mut ui)
         };
         // no taller than the room left between its top and the bottom of the work area (above the dock): at
@@ -1177,7 +1238,7 @@ impl Flyout {
         }
         let oy = oy - self.scroll;
         {
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, dark_fg: false, fs: s, still: true };
             if self.overflow > 0.0 {
                 // clipped to the panel, its edges fading where more is to scroll to
                 let (sc, ov) = (self.scroll, self.overflow);
@@ -1239,6 +1300,112 @@ impl Flyout {
         }
     }
 
+    /// Bubble panel attached to a capsule: exact capsule width, aligned left/right, bottom curve
+    /// following the capsule's top outline so the two read as one continuous shape.
+    fn render_bubble_panel(&mut self, b: crate::capsule::BubbleAnchor) {
+        use crate::capsule as cap;
+        let w = b.width_dip(self.dpi);
+        let (padx, pady) = self.content.padding();
+        let s = self.dpi;
+        let cw = (w - 2.0 * padx).max(24.0);
+        let max_h = 1000.0;
+        let pw = ((w + 2.0 * MARGIN) * s).ceil().max(1.0) as u32;
+        let (ox, oy) = (MARGIN + padx, MARGIN + pady);
+        let style = cap::bubble_style();
+        let dark_fg = !style.light_fg;
+        let mut spots = Vec::new();
+        let ch = {
+            let mut scratch = Pixmap::new(pw, ((max_h + 2.0 * MARGIN) * s) as u32).unwrap();
+            let mut ui = Ui { pm: &mut scratch, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, dark_fg, fs: s, still: true };
+            self.content.draw(&mut ui)
+        };
+        let room = (b.top_px as f32 / s - 2.0 * MARGIN).max(120.0);
+        let content_h = (ch + 2.0 * pady).min(max_h).min(room);
+        self.overflow = (ch + 2.0 * pady - content_h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.overflow);
+        // Bottom curve follows capsule's top outline down to capsule midline (never covering icons).
+        // Glass overlaps 3 DIPs past the curve to cover the capsule rim; solid uses zero overlap.
+        let r_cap = b.radius_dip.min(w / 2.0);
+        let overlap_dip = if style.glass { 4.0 } else { 0.0 };
+        let total_h = ((MARGIN + content_h + r_cap + 2.0) * s).ceil() as u32;
+        let mpx = (MARGIN * s).round() as i32;
+        let x = b.left_px - mpx;
+        let y = b.top_px - ((MARGIN + content_h) * s).round() as i32;
+
+        if style.glass {
+            let top_px = y + mpx;
+            let bottom_px = b.top_px + (r_cap * s).round() as i32;
+            let covers = self.bubble_glass.as_ref().is_some_and(|g| cap::bubble_glass_covers(g, b, top_px, bottom_px));
+            if self.bubble_glass.is_none() || self.bubble_glass_style != Some(style) || !covers {
+                // Capture a generous area behind the bubble once; capsule moves/resizes within it reuse it.
+                self.bubble_glass = cap::build_bubble_glass_area(b, top_px, bottom_px, s, style);
+                self.bubble_glass_style = Some(style);
+            }
+        } else {
+            self.bubble_glass = None;
+            self.bubble_glass_style = None;
+        }
+        let Some(mut pm) = Pixmap::new(pw, total_h) else { return };
+        cap::paint_bubble_bg(
+            &mut pm.as_mut(),
+            Transform::from_scale(s, s),
+            &cap::BubblePaint {
+                style,
+                x_dip: MARGIN,
+                y_dip: MARGIN,
+                w_dip: w,
+                cap_top_dip: MARGIN + content_h,
+                r_cap_dip: r_cap,
+                overlap_dip,
+                win_screen_x: x as f32,
+                win_screen_y: y as f32,
+                glass_src: self.bubble_glass.clone(),
+            },
+            true,
+        );
+
+        spots.clear();
+        {
+            let mut ui = Ui { pm: &mut pm, s, ox, oy: oy - self.scroll, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, dark_fg, fs: s, still: true };
+            if self.overflow > 0.0 {
+                let (sc, ov) = (self.scroll, self.overflow);
+                let fade = [if sc > 0.5 { 18.0 } else { 0.0 }, if sc < ov - 0.5 { 18.0 } else { 0.0 }, 0.0, 0.0];
+                let content = &mut self.content;
+                ui.layer(-padx, sc - pady + 1.0, w, content_h - 2.0, 1.0, 1.0, fade, |ui| {
+                    content.draw(ui);
+                });
+            } else {
+                self.content.draw(&mut ui);
+            }
+        }
+        self.spots = spots;
+        self.view = (s, ox, oy - self.scroll);
+        self.pos = (x, y);
+        self.content.placed(&self.spots, (x + (ox * s) as i32, y + (oy * s) as i32), s);
+
+        BUBBLE_PASS_TOP.with(|c| c.set((self.hwnd.0 as isize, b.top_px)));
+
+        if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != total_h) {
+            self.surface = Surface::new(pw, total_h);
+        }
+        let t = if motion() && self.moved.is_none() { (self.born.elapsed().as_secs_f32() * 1000.0 / PANEL_IN_MS).min(1.0) } else { 1.0 };
+        if t < 1.0 {
+            let e = 1.0 - (1.0 - t).powi(3);
+            let z = 0.98 + 0.02 * e;
+            let ax = pw as f32 / 2.0;
+            let ay = (MARGIN + content_h) * s;
+            if let Some(mut out) = Pixmap::new(pw, total_h) {
+                let paint = PixmapPaint { opacity: e, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                out.draw_pixmap(0, 0, pm.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z), None);
+                pm = out;
+            }
+        }
+        if let Some(sf) = self.surface.as_mut() {
+            sf.bytes().copy_from_slice(&pm.data()[..(pw * total_h * 4) as usize]);
+            sf.present(self.hwnd, x, y);
+        }
+    }
+
     /// Full screen: an opaque backdrop over the whole monitor, the panel's content scaled up in its middle.
     fn render_full(&mut self, w: f32, panel_h: f32, padx: f32, pady: f32) {
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
@@ -1252,7 +1419,7 @@ impl Flyout {
         let mut spots = Vec::new();
         {
             let cw = w - 2.0 * padx;
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, dark_fg: false, fs: s, still: true };
             self.content.draw(&mut ui);
         }
         self.spots = spots;
@@ -1269,6 +1436,12 @@ impl Flyout {
     }
 }
 
+impl Drop for Flyout {
+    fn drop(&mut self) {
+        self.clear_bubble_shared();
+    }
+}
+
 /// Test aid: a full-screen panel over the blurred wallpaper at `w` x `h` DIPs and scale `s`.
 #[cfg(test)]
 pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32, u32, Vec<u8>) {
@@ -1277,7 +1450,7 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     let back = stage_backdrop(pw, ph);
     let mut pm = (*back).clone();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
+    let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, dark_fg: false, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1293,7 +1466,7 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
     let (x, y) = ((sw - pw as i32) / 2, (sh - ph as i32) / 2);
     let mut pm = Flyout::build_glass(x, y, pw, ph, w, panel_h, s).unwrap();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, dark_fg: false, fs: s, still: true };
     content.draw(&mut ui);
     // on a mid-grey so the shadow and the rim show
     let mut out = Pixmap::new(pw, ph).unwrap();
@@ -1312,7 +1485,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let mut spots = Vec::new();
     let mut scratch = Pixmap::new(pw, (1200.0 * s) as u32).unwrap();
     let ch = {
-        let mut ui = Ui { pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+        let mut ui = Ui { pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, dark_fg: false, fs: s, still: true };
         content.draw(&mut ui)
     };
     let panel_h = ch + 2.0 * pady;
@@ -1325,7 +1498,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, dark_fg: false, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1337,11 +1510,123 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
         let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
-        let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
+        let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, dark_fg: false, fs: s, still: true };
         let chip = "开发工具";
         assert_eq!(ui.smooth_label_mid(8.0, 14.0, chip, 14.0, white(255), None), ui.smooth_label_width(chip, 14.0));
         let limit = ui.smooth_label_width("应用 A…", 17.0);
         assert_eq!(ui.smooth_label_mid(0.0, 14.0, "应用 ABCDEFG", 17.0, white(255), Some(limit)), limit);
+    }
+}
+
+#[cfg(test)]
+mod bubble_render_tests {
+    use super::*;
+    use crate::capsule as cap;
+
+    #[test]
+    fn dark_fg_flips_grey_text_and_keeps_accents() {
+        let mut pm = Pixmap::new(64, 64).unwrap();
+        let mut spots = Vec::new();
+        let mut ui = Ui { pm: &mut pm, s: 1.0, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 64.0, dark_fg: true, fs: 1.0, still: true };
+        assert_eq!(ui.adapt_fg((255, 255, 255, 230)), (20, 22, 26, 230));
+        assert_eq!(ui.adapt_fg((240, 240, 240, 30)), (20, 22, 26, 30));
+        assert_eq!(ui.adapt_fg((10, 132, 255, 255)), (10, 132, 255, 255));
+        ui.dark_fg = false;
+        assert_eq!(ui.adapt_fg((255, 255, 255, 230)), (255, 255, 255, 230));
+    }
+
+    #[test]
+    #[ignore]
+    fn bubble_composite_snapshot() {
+        // Offscreen composite of capsule pill + attached bubble in solid light and dark glass modes.
+        for (glass, name, bg, tint, light_fg) in [
+            (false, "solid_light", (236, 240, 246), 0.0, false),
+            (false, "solid_deep", (14, 38, 78), 0.0, true),
+            (true, "glass_mist", (232, 236, 242), 0.32 * 0.85, false),
+        ] {
+            let (w, h) = (460u32, 440u32);
+            // Wallpaper-ish backdrop with colour patches for the glass sample.
+            let mut strip = Pixmap::new(w, h).unwrap();
+            strip.fill(Color::from_rgba8(70, 110, 160, 255));
+            for (cx, cy, col) in [(120u32, 140u32, (200u8, 110, 150)), (330, 260, (80, 180, 160)), (240, 40, (230, 200, 90))] {
+                if let Some(p) = PathBuilder::from_circle(cx as f32, cy as f32, 90.0) {
+                    let mut pt = Paint::default();
+                    pt.set_color(Color::from_rgba8(col.0, col.1, col.2, 255));
+                    strip.fill_path(&p, &pt, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            crate::gfx::blur(&mut strip, 14.0);
+            let strip = std::sync::Arc::new(strip);
+            let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+
+            let mut scene = Pixmap::new(w, h).unwrap();
+            let sp: &Pixmap = &strip;
+            scene.draw_pixmap(0, 0, sp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let (cap_x, cap_y, cap_w, cap_h) = (40.0f32, 350.0f32, 380.0f32, 38.0f32);
+            let st = cap::PlateStyle {
+                glass, bg, alpha: 0.78, tint_a: tint,
+                fg: if light_fg { (255, 255, 255) } else { (20, 22, 26) },
+                light_fg, scale: 1.0,
+            };
+            // Capsule pill fill (below bubble), painted like dock::paint_glass_pills (straight glass strip).
+            if glass {
+                if let Some(p) = gfx::rrect(cap_x, cap_y, cap_w, cap_h, cap_h / 2.0) {
+                    let sp2: &Pixmap = &strip;
+                    cap::paint_glass_into(&mut scene.as_mut(), &p, st.bg, st.tint_a, Some((rect, sp2)), (0.0, 0.0));
+                }
+            } else if let Some(p) = gfx::rrect(cap_x, cap_y, cap_w, cap_h, cap_h / 2.0) {
+                let mut paint = Paint { anti_alias: true, ..Default::default() };
+                paint.set_color(Color::from_rgba8(st.bg.2, st.bg.1, st.bg.0, (st.alpha * 255.0) as u8));
+                scene.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            // Paint bubble on its own layer first (like a separate layered HWND), then composite over scene.
+            let glass_src = if glass {
+                let mut tinted = (*strip).clone();
+                cap::composite_tint(tinted.data_mut(), st.bg, st.tint_a);
+                Some((rect, std::sync::Arc::new(tinted)))
+            } else { None };
+            let mut layer = Pixmap::new(w, h).unwrap();
+            cap::paint_bubble_bg(
+                &mut layer.as_mut(),
+                Transform::identity(),
+                &cap::BubblePaint {
+                    style: st, x_dip: cap_x, y_dip: 80.0, w_dip: cap_w,
+                    cap_top_dip: cap_y, r_cap_dip: cap_h / 2.0, overlap_dip: if glass { 4.0 } else { 0.0 },
+                    win_screen_x: 0.0, win_screen_y: 0.0,
+                    glass_src,
+                },
+                true,
+            );
+            scene.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let mut spots = Vec::new();
+            {
+                let mut ui = Ui {
+                    pm: &mut scene, s: 1.0, ox: cap_x + 14.0, oy: 94.0, mouse: None, pressed: None,
+                    spots: &mut spots, w: cap_w - 28.0, dark_fg: !light_fg, fs: 1.0, still: true,
+                };
+                ui.text(0.0, 0.0, "Quick Settings · 快捷设置", 14.0, 600, white(0xF2), 340.0);
+                ui.fill(0.0, 34.0, 108.0, 46.0, 8.0, white(0x18));
+                ui.fill(116.0, 34.0, 108.0, 46.0, 8.0, white(0x18));
+                ui.text_mid(12.0, 57.0, "Wi-Fi", 12.0, 500, white(0xEE), 90.0);
+                ui.text_mid(128.0, 57.0, "Bluetooth", 12.0, 500, white(0xEE), 90.0);
+                ui.divider(98.0);
+                ui.text(0.0, 112.0, "Battery 92% · 深色前景自适应", 12.0, 400, white(0xD8), 340.0);
+            }
+            let path = format!(r"{}\target\bubble_{name}.png", env!("CARGO_MANIFEST_DIR"));
+            assert!(gfx::save_png(&path, w, h, scene.data()));
+            // Seam check at horizontal centre around the bubble's bottom cut/curve: pixels stay continuous.
+            let row_rgb = |y: u32| {
+                let i = ((y * w + 230) * 4) as usize;
+                let d = scene.data();
+                (d[i + 2] as i32, d[i + 1] as i32, d[i] as i32)
+            };
+            let check_top = (cap_y + if glass { 4.0 } else { 0.0 }) as u32;
+            for y in (check_top - 7)..(check_top + 7) {
+                let a = row_rgb(y);
+                let b = row_rgb(y + 1);
+                assert!((a.0 - b.0).abs().max((a.1 - b.1).abs()).max((a.2 - b.2).abs()) <= 2, "{name}: seam jump at y={y}: {a:?} vs {b:?}");
+            }
+        }
     }
 }
 

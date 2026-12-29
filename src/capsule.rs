@@ -810,6 +810,245 @@ impl CapsuleTheme {
     }
 }
 
+/// Style shared by capsule plates and the bubble flyouts/menus attached to them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlateStyle {
+    pub glass: bool,
+    pub bg: (u8, u8, u8),
+    pub alpha: f32,
+    pub tint_a: f32,
+    pub fg: (u8, u8, u8),
+    pub light_fg: bool,
+    pub scale: f64,
+}
+
+
+
+impl Default for PlateStyle {
+    fn default() -> Self {
+        Self { glass: false, bg: (9, 10, 12), alpha: 0.91, tint_a: 0.0, fg: (255, 255, 255), light_fg: true, scale: 1.0 }
+    }
+}
+
+impl From<PlateStyle> for CapsuleTheme {
+    fn from(s: PlateStyle) -> Self {
+        Self { glass: s.glass, bg: s.bg, alpha: s.alpha, fg: s.fg, light_fg: s.light_fg, scale: s.scale }
+    }
+}
+
+/// Source-over blend of an sRGB `rgb` tint with `alpha` (0..1) onto premultiplied BGRA pixels.
+pub fn composite_tint(data: &mut [u8], rgb: (u8, u8, u8), alpha: f32) {
+    let pa = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if pa == 0 {
+        return;
+    }
+    let inv = 255 - pa;
+    for px in data.chunks_exact_mut(4) {
+        px[0] = (px[0] as u32 * inv / 255 + rgb.2 as u32 * pa / 255).min(255) as u8;
+        px[1] = (px[1] as u32 * inv / 255 + rgb.1 as u32 * pa / 255).min(255) as u8;
+        px[2] = (px[2] as u32 * inv / 255 + rgb.0 as u32 * pa / 255).min(255) as u8;
+    }
+}
+
+/// Screen-px rectangle and pill corner radius of the capsule a bubble attaches to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubbleAnchor {
+    pub left_px: i32,
+    pub right_px: i32,
+    pub top_px: i32,
+    pub radius_dip: f32,
+}
+
+impl BubbleAnchor {
+    pub fn width_dip(self, dpi: f32) -> f32 {
+        (self.right_px - self.left_px).max(1) as f32 / dpi
+    }
+}
+
+pub const BUBBLE_R_TOP: f32 = 22.0;
+
+static BUBBLE_STYLE: std::sync::Mutex<PlateStyle> = std::sync::Mutex::new(PlateStyle {
+    glass: false, bg: (9, 10, 12), alpha: 0.91, tint_a: 0.0,
+    fg: (255, 255, 255), light_fg: true, scale: 1.0,
+});
+
+pub fn publish_bubble_style(style: PlateStyle) {
+    *BUBBLE_STYLE.lock().unwrap() = style;
+}
+
+pub fn bubble_style() -> PlateStyle {
+    *BUBBLE_STYLE.lock().unwrap()
+}
+
+/// Capture the screen region behind a bubble once and pre-tint the blurred result (matching the
+/// capsule glass blur and tint) so subsequent bubble repaints are pure integer blits.
+pub fn build_bubble_glass(region: windows::Win32::Foundation::RECT, dpi: f32, style: PlateStyle) -> Option<(windows::Win32::Foundation::RECT, std::sync::Arc<Pixmap>)> {
+    let w = (region.right - region.left).max(1) as u32;
+    let h = (region.bottom - region.top).max(1) as u32;
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let mut p = gfx::capture_screen(region.left, region.top, w, h)?;
+    gfx::blur(&mut p, 18.0 * dpi / 1.5);
+    composite_tint(p.data_mut(), style.bg, style.tint_a);
+    Some((region, std::sync::Arc::new(p)))
+}
+
+/// Generous capture region around a bubble so small capsule moves/resizes reuse the same blurred
+/// background without recapturing (which would also capture the bubble window itself).
+pub fn build_bubble_glass_area(anchor: BubbleAnchor, top_px: i32, bottom_px: i32, dpi: f32, style: PlateStyle) -> Option<(windows::Win32::Foundation::RECT, std::sync::Arc<Pixmap>)> {
+    let pad_x = (92.0 * dpi) as i32;
+    let region = windows::Win32::Foundation::RECT {
+        left: anchor.left_px - pad_x,
+        top: (top_px - (24.0 * dpi) as i32).max(0),
+        right: anchor.right_px + pad_x,
+        bottom: bottom_px + (32.0 * dpi) as i32,
+    };
+    build_bubble_glass(region, dpi, style)
+}
+
+pub fn bubble_glass_covers(src: &(windows::Win32::Foundation::RECT, std::sync::Arc<Pixmap>), anchor: BubbleAnchor, top_px: i32, bottom_px: i32) -> bool {
+    let r = src.0;
+    r.left <= anchor.left_px && r.right >= anchor.right_px && r.top <= top_px && r.bottom >= bottom_px
+}
+
+/// Bubble path in destination-window DIPs. Bottom flat segment sits at `cap_top + overlap`; the side
+/// fillets curve smoothly down to the capsule's midline (`cap_top + r_cap`) where outer sides meet it.
+pub fn bubble_path(x: f32, y: f32, w: f32, cap_top: f32, r_cap: f32, r_top: f32, overlap: f32) -> Option<Path> {
+    let r_cap = r_cap.min(w / 2.0).max(1.0);
+    let r_top = r_top.min(w / 2.0);
+    let y_flat = (cap_top + overlap).min(cap_top + r_cap - 0.5);
+    let y_tip = cap_top + r_cap;
+    let dh = (y_tip - y_flat).max(1.0);
+    let (l, r) = (x, x + w);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + r_top, y);
+    pb.line_to(r - r_top, y);
+    pb.quad_to(r, y, r, y + r_top);
+    pb.line_to(r, y_tip);
+    pb.cubic_to(r, y_flat + dh * 0.45, r - r_cap * 0.55, y_flat, r - r_cap, y_flat);
+    pb.line_to(l + r_cap, y_flat);
+    pb.cubic_to(l + r_cap * 0.55, y_flat, l, y_flat + dh * 0.45, l, y_tip);
+    pb.line_to(l, y + r_top);
+    pb.quad_to(l, y, l + r_top, y);
+    pb.close();
+    pb.finish()
+}
+
+/// Paint frosted glass (straight sample of the shared blurred strip + `rgb` tint at `tint_a`) inside
+/// `path_win` (already in `pm` pixel coordinates). Used by both capsule plates and attached bubbles so
+/// overlapping glass pixels are bit-identical. `dst_origin` is screen px of `pm`'s pixel (0, 0).
+pub fn paint_glass_into(
+    pm: &mut PixmapMut,
+    path_win: &Path,
+    rgb: (u8, u8, u8),
+    tint_a: f32,
+    behind: Option<(windows::Win32::Foundation::RECT, &Pixmap)>,
+    dst_origin: (f32, f32),
+) -> bool {
+    if let Some((region, src)) = behind {
+        if let Some(mut mask) = tiny_skia::Mask::new(pm.width(), pm.height()) {
+            mask.fill_path(path_win, FillRule::Winding, true, Transform::identity());
+            // Integer pixel shift (no resampling): exact texel copy from the blurred strip.
+            let dx = region.left - dst_origin.0.round() as i32;
+            let dy = region.top - dst_origin.1.round() as i32;
+            let srcp: &Pixmap = src;
+            pm.draw_pixmap(dx, dy, srcp.as_ref(), &PixmapPaint { quality: FilterQuality::Nearest, ..Default::default() }, Transform::identity(), Some(&mask));
+            let pa = (tint_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if pa > 0 {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(rgb.2, rgb.1, rgb.0, pa));
+                pm.fill_path(path_win, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+pub struct BubblePaint {
+    pub style: PlateStyle,
+    pub x_dip: f32,
+    pub y_dip: f32,
+    pub w_dip: f32,
+    /// Capsule top line position in the same window-DIP space as `y_dip`.
+    pub cap_top_dip: f32,
+    pub r_cap_dip: f32,
+    pub overlap_dip: f32,
+    /// Screen px position of the destination pixmap's pixel (0, 0).
+    pub win_screen_x: f32,
+    pub win_screen_y: f32,
+    /// Pre-tinted, pre-blurred background captured once for this bubble (screen rect + pixels).
+    pub glass_src: Option<(windows::Win32::Foundation::RECT, std::sync::Arc<Pixmap>)>,
+}
+
+/// Paint the bubble's shadow and background (matching the capsule's solid or glass look) into `pm`
+/// at the `scale` DPI transform, returning the bubble path in window pixel coordinates.
+pub fn paint_bubble_bg(pm: &mut PixmapMut, tf: Transform, p: &BubblePaint, shadow: bool) -> Option<Path> {
+    let path_local = bubble_path(p.x_dip, p.y_dip, p.w_dip, p.cap_top_dip, p.r_cap_dip, BUBBLE_R_TOP, p.overlap_dip)?;
+    let path_win = path_local.clone().transform(tf)?;
+    let s = tf.sx;
+    if shadow {
+        // Clip the shadow above the capsule's top edge so the bubble casts no shadow onto its own capsule.
+        if let Some(mut smask) = tiny_skia::Mask::new(pm.width(), pm.height()) {
+            let limit_y = (p.cap_top_dip * tf.sy).round().max(0.0);
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, pm.width() as f32, limit_y) {
+                smask.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, true, Transform::identity());
+            }
+            // Feather the mask's bottom edge so there is no hard horizontal shadow cut line at the seam.
+            let fade_px = 16.0 * s;
+            let w_px = smask.width();
+            let h_px = smask.height();
+            let smd = smask.data_mut();
+            for y in 0..(limit_y as u32).min(h_px) {
+                let yf = y as f32 + 0.5;
+                let factor = ((limit_y - yf) / fade_px).clamp(0.0, 1.0);
+                if factor < 1.0 {
+                    let row = &mut smd[(y * w_px) as usize..((y + 1) * w_px) as usize];
+                    for v in row {
+                        *v = (*v as f32 * factor).round() as u8;
+                    }
+                }
+            }
+            let base = tf.pre_translate(0.0, 4.0);
+            if let Some(sp) = path_local.clone().transform(base) {
+                if let Some((sh, ox, oy)) = gfx::shadow(&sp, 12.0 * s, (0, 0, 0, 0x70)) {
+                    pm.draw_pixmap(ox.round() as i32, oy.round() as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&smask));
+                }
+            }
+        }
+    }
+    // Clear shadow under the bubble itself so translucent fills don't darken.
+    let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Default::default() };
+    pm.fill_path(&path_win, &clear, FillRule::Winding, Transform::identity(), None);
+
+    if p.style.glass {
+        if let Some((region, src)) = &p.glass_src {
+            if (region.top as f32) <= (p.win_screen_y + p.y_dip * tf.sy) + 2.0 {
+                // `src` is already tinted for this style: blit straight through the bubble mask.
+                let mut mask = tiny_skia::Mask::new(pm.width(), pm.height())?;
+                mask.fill_path(&path_win, FillRule::Winding, true, Transform::identity());
+                let dx = region.left - p.win_screen_x.round() as i32;
+                let dy = region.top - p.win_screen_y.round() as i32;
+                let srcp: &Pixmap = src;
+                pm.draw_pixmap(dx, dy, srcp.as_ref(), &PixmapPaint { quality: tiny_skia::FilterQuality::Nearest, ..Default::default() }, Transform::identity(), Some(&mask));
+                return Some(path_win);
+            }
+        }
+        let base_a = (p.style.tint_a.max(0.68) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let mut paint = Paint { anti_alias: true, ..Default::default() };
+        paint.set_color(Color::from_rgba8(p.style.bg.2, p.style.bg.1, p.style.bg.0, base_a));
+        pm.fill_path(&path_win, &paint, FillRule::Winding, Transform::identity(), None);
+        return Some(path_win);
+    }
+    let a = (p.style.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    paint.set_color(Color::from_rgba8(p.style.bg.2, p.style.bg.1, p.style.bg.0, a));
+    pm.fill_path(&path_win, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(path_win)
+}
+
 /// Paint the solid capsule background for `[x, y, w, h]` in DIPs through `base`. In glass mode the
 /// frosted backdrop is painted by `dock` beforehand and this only adds a thin rim.
 pub fn draw_capsule(pm: &mut PixmapMut, base: Transform, x: f32, y: f32, w: f32, h: f32, theme: CapsuleTheme) {
@@ -1374,5 +1613,29 @@ mod tests {
         assert!(light_fg_for_lum(rel_luminance((9, 10, 12))));
         assert!(!light_fg_for_lum(rel_luminance((245, 243, 240))));
         assert!(light_fg_for_lum(rel_luminance((20, 40, 90))));
+    }
+
+    #[test]
+    fn bubble_path_width_and_join_match_capsule() {
+        // Capsule top at y=200, overlap 0.5, pill radius 19: side tips at midline 219, never below.
+        let p = bubble_path(10.0, 20.0, 320.0, 200.0, 19.0, BUBBLE_R_TOP, 0.5).unwrap();
+        let b = p.bounds();
+        assert!((b.left() - 10.0).abs() < 0.01 && (b.right() - 330.0).abs() < 0.01);
+        assert!((b.top() - 20.0).abs() < 0.01);
+        assert!((b.bottom() - 219.0).abs() < 0.01);
+        assert!(b.bottom() <= 200.0 + 19.0 + 0.001);
+
+        // Inside the panel the fill is opaque/solid with the chosen colour; below cap_top it only overlaps.
+        let mut pm = Pixmap::new(360, 240).unwrap();
+        let st = PlateStyle { glass: false, bg: (12, 34, 56), alpha: 0.8, ..PlateStyle::default() };
+        paint_bubble_bg(&mut pm.as_mut(), Transform::from_scale(1.0, 1.0), &BubblePaint {
+            style: st, x_dip: 10.0, y_dip: 20.0, w_dip: 320.0, cap_top_dip: 200.0, r_cap_dip: 19.0, overlap_dip: 0.0, win_screen_x: 0.0, win_screen_y: 0.0, glass_src: None,
+        }, false);
+        let idx = (120 * 360 + 170) * 4;
+        // 80% of blue-ish bg (BGR 56,34,12) over transparent -> alpha ~204
+        assert!((pm.data()[idx + 3] as i32 - 204).abs() <= 2);
+        assert_eq!(pm.data()[idx], 45); // premultiplied BGR: 56 * 0.8
+        // Outside the bubble and capsule (near top-left corner) stays transparent.
+        assert_eq!(pm.data()[(25 * 360 + 12) * 4 + 3], 0);
     }
 }

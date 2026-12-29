@@ -42,6 +42,7 @@ impl TrayFly {
         let mut shown = Vec::new();
         let mut hover_tip: Option<(f32, f32, String)> = None;
         const WCELL: f32 = 38.0;
+        let x0 = ((ui.w - 5.0 * WCELL) / 2.0).max(0.0);
         let hot = self.hot;
         let h = tray::with_icons(|icons| {
             let now = Instant::now();
@@ -57,7 +58,7 @@ impl TrayFly {
                 ui.text_wrap(4.0, 6.0, msg, 12.0, 400, white(0x90), ui.w - 8.0)
             } else {
                 for (i, ic) in visible.iter().enumerate() {
-                    let (cx, cy) = ((i % 5) as f32 * WCELL, (i / 5) as f32 * WCELL);
+                    let (cx, cy) = (x0 + (i % 5) as f32 * WCELL, (i / 5) as f32 * WCELL);
                     let id = ID_ICON + i as u32;
                     if ui.hit(id, cx, cy, WCELL, WCELL) {
                         ui.fill(cx, cy, WCELL, WCELL, 5.0, white(0x18));

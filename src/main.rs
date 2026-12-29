@@ -285,6 +285,23 @@ impl App {
         if let Some(b) = self.bar.as_mut() {
             b.set_open_extra(None);
         }
+        self.dock.set_status_popup_open(false);
+    }
+
+    /// Keep an attached bubble flyout aligned to its capsule as the capsule moves/resizes, and hold
+    /// the capsule (auto-hide) while the bubble is open.
+    fn sync_bubble_flyout(&mut self) {
+        let bubble_kind = self.fly.as_ref().filter(|f| f.is_bubble()).map(|f| f.kind);
+        self.dock.set_status_popup_open(bubble_kind.is_some());
+        let Some(kind) = bubble_kind else { return };
+        let Some(anchor) = self.dock.status_bubble_anchor(kind) else {
+            return;
+        };
+        if let Some(f) = self.fly.as_mut() {
+            if f.set_bubble_anchor(anchor) {
+                f.render();
+            }
+        }
     }
 
     /// Open a menu bar extra under the item ending at `right_px`, or close it if it is the one open.
@@ -338,6 +355,8 @@ impl App {
         let dpi = self.dock.dpi;
         if kind.centred() {
             self.fly = Some(flyout::Flyout::open(kind, content, right_px, (80.0 * dpi) as i32, dpi));
+        } else if let Some(b) = self.dock.status_bubble_anchor(kind) {
+            self.fly = Some(flyout::Flyout::open_above_bubble(kind, content, b, dpi));
         } else if let Some((right, top)) = anchor.or_else(|| self.dock.status_flyout_anchor(kind)) {
             self.fly = Some(flyout::Flyout::open_above(kind, content, right, top, dpi));
         }
@@ -731,7 +750,10 @@ impl App {
                             // Capsule Wi-Fi tile chevron opens the real Wi-Fi list flyout directly (Wi-Fi slot
                             // itself maps to Quick Settings above, so bypass toggle_flyout to avoid a loop).
                             if self.dock.config().dock_style == "capsule" {
-                                if let Some((right, top)) = self.dock.status_flyout_anchor(menubar::Extra::Wifi) {
+                                if let Some(b) = self.dock.status_bubble_anchor(menubar::Extra::Wifi) {
+                                    let dpi = self.dock.dpi;
+                                    self.fly = Some(flyout::Flyout::open_above_bubble(menubar::Extra::Wifi, Box::new(fly_wifi::WifiFly::new()), b, dpi));
+                                } else if let Some((right, top)) = self.dock.status_flyout_anchor(menubar::Extra::Wifi) {
                                     let dpi = self.dock.dpi;
                                     self.fly = Some(flyout::Flyout::open_above(menubar::Extra::Wifi, Box::new(fly_wifi::WifiFly::new()), right, top, dpi));
                                 }
@@ -746,7 +768,14 @@ impl App {
                     }
                 }
             }
-            Ev::Settings(ch) => return self.on_settings(ch),
+            Ev::Settings(ch) => {
+                let r = self.on_settings(ch);
+                if r && self.fly.as_ref().is_some_and(|f| f.is_bubble()) {
+                    self.dock.frame();
+                    self.sync_bubble_flyout();
+                }
+                return r;
+            }
             Ev::Spotlight => self.open_spotlight(),
             Ev::Genie(ge) => {
                 if let Some(g) = self.genie.as_mut() {
@@ -1097,6 +1126,7 @@ Copy winoriel.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\WinO
                     }
                 }
             }
+            app.sync_bubble_flyout();
             if app.awake() {
                 let t0 = std::time::Instant::now();
                 hang::mark(hang::FRAME, 0, 0);
@@ -1104,6 +1134,7 @@ Copy winoriel.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\WinO
                     app.dock.frame();
                 }
                 for d in &mut app.secondary { if d.awake { d.frame(); } }
+                app.sync_bubble_flyout();
                 // an opening or moving flyout steps with the screen too
                 for f in [app.fly.as_mut(), app.win.as_mut()].into_iter().flatten() {
                     if f.animating() {

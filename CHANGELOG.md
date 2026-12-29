@@ -8,6 +8,14 @@ Each release on GitHub uses its section from this file as its notes.
 
 ### Added
 
+- Capsule popups now share the active capsule plate style: status capsule flyouts (Quick Settings, Notification
+  Center, tray overflow, keyboard layout, Wi-Fi) and app-icon right-click menus are equal in width to and aligned
+  with their capsule, joined as one bubble with rounded top corners and no seam at the connection. Glass mode
+  samples the same live frosted backdrop continuously across popup and capsule; text and highlights adapt between
+  light and dark ink on light backgrounds. The app capsule context menu is non-modal, so hover magnification and
+  capsule animations keep running while it is open; right-clicking the app capsule again closes it, and open popups
+  follow their capsule's width and position as it moves, resizes or changes scale.
+
 - Settings → Dock now has a **Capsule size** slider in capsule mode (`CapsuleScale`, 75%–150%, default 100%), scaling all
   three capsules — height, app icons, status/resource icons and text, spacing and hover pills — together. The classic
   Size slider (`IconSize`) is unchanged for classic dock mode.
